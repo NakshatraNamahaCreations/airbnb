@@ -9,6 +9,13 @@ const OTP_LEN = 6;
 const OTP_TTL_MIN = 10;       // dev TTL
 const MAX_ATTEMPTS = 5;
 
+// Fixed-OTP test accounts for app-store review (Google Play / App Store).
+// These phones bypass real SMS and always use the mapped OTP. They behave like
+// any other user once verified. Keep this list tiny and review-only.
+const REVIEW_OTPS = {
+  '1234567890': '123456',
+};
+
 const generateOtp = () => String(Math.floor(10 ** (OTP_LEN - 1) + Math.random() * 9 * 10 ** (OTP_LEN - 1)));
 const minutesFromNow = (m) => new Date(Date.now() + m * 60 * 1000);
 
@@ -43,7 +50,9 @@ const startOtp = async(req, res) => {
       { $set: { status: 'expired' } },
     );
 
-    const otp = generateOtp();
+    // Review/test accounts get a fixed OTP and skip the SMS gateway entirely.
+    const isReviewPhone = Object.prototype.hasOwnProperty.call(REVIEW_OTPS, phone);
+    const otp = isReviewPhone ? REVIEW_OTPS[phone] : generateOtp();
     const otpHash = await bcrypt.hash(otp, 10);
     const sessionId = uuidv4();
 
@@ -55,8 +64,10 @@ const startOtp = async(req, res) => {
       attempts: 0,
       expiresAt: minutesFromNow(OTP_TTL_MIN),
     });
-    
+
+    if (!isReviewPhone) {
       await sendOtpSms(phone, otp);
+    }
 
     const payload = { sessionId, expiresInMinutes: OTP_TTL_MIN };
 
