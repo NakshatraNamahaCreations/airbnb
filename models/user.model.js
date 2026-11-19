@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { LANGUAGES } from "../constants/enums.js";
 import { type } from "os";
 
 const PanSchema = new mongoose.Schema({
@@ -86,6 +87,7 @@ const userSchema = mongoose.Schema(
       // Add more fields based on your needs, such as phone number, bio, etc.
     },
     preferences: { type: Map, of: String, default: {} }, // guest personal prefs
+    language: { type: String, enum: LANGUAGES, default: 'en' }, // app UI language
     recentlyViewed: [
       {
         listing: { type: mongoose.Schema.Types.ObjectId, ref: "Listing" },

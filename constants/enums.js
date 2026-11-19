@@ -206,4 +206,7 @@ const SUGGESTED_DESTINATIONS = [{
 },
 ];
 
-export { roles, STATES, AMENITIES, SUGGESTED_DESTINATIONS };
+// App UI languages a user can choose (ISO 639-1). Default 'en'.
+const LANGUAGES = ['en', 'kn', 'te', 'ta', 'hi'];
+
+export { roles, STATES, AMENITIES, SUGGESTED_DESTINATIONS, LANGUAGES };

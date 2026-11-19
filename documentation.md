@@ -76,6 +76,7 @@ Key fields:
 - `suspendedAt`, `suspensionReason`
 - `profile`: `{ age, gender, location }`
 - `preferences`: `Map<String, String>`
+- `language` — app UI language, enum `['en', 'kn', 'te', 'ta', 'hi']` (`LANGUAGES` in constants/enums.js), default `'en'`. Returned in the `user` object of `/auth/otp/verify` and `/auth/register`, and by `GET /users/me`.
 - `recentlyViewed: [{ listing: ObjectId(Listing), viewedAt }]`
 - `hostProfile`: `{ payoutDetails: { bankName, accountNumber, ifsc }, documents: [String], wishlistIds: [ObjectId(Wishlist)] }`
 - `aadhaar: Boolean`, `face: Boolean`, `faceUrl`, `faceMatchPercent`
@@ -168,7 +169,7 @@ Written automatically by [utils/auditLogger.js](utils/auditLogger.js) `writeAudi
 2. `POST /auth/otp/verify` — caller passes `{ sessionId, phone, otp }`. Server marks the session `verified` and either:
    - returns `{ data: { token, isNew: false, user } }` if a `User` exists for the phone, or
    - returns `{ data: { isNew: true, required: ['name','dateOfBirth','email'], phone } }` (no token yet).
-3. `POST /auth/register` — for new users; submits the required fields with the verified `sessionId`. Server creates the `User`, consumes the session, and returns `{ data: { token, isNew: true, user } }`.
+3. `POST /auth/register` — for new users; submits the required fields with the verified `sessionId`, plus optional `language` (unsupported values become `'en'`). Server creates the `User`, consumes the session, and returns `{ data: { token, isNew: true, user } }`.
 
 JWT payload (user): `{ userId, userRoles, email }`. TTL 30 days. Signed with `process.env.JWT_SECRET`. See [utils/createToken.js](utils/createToken.js).
 
@@ -219,7 +220,7 @@ All paths under `/api/v1`. Auth column:
 | --- | --- | --- | --- |
 | GET | `/users/me` | user | Current user document |
 | GET | `/users/me/wishlists/overview` | user | Recently viewed + wishlists with cover images |
-| PATCH | `/users/me/:id` | user | Self-update (name/email/DoB) — `:id` is ignored, uses `req.userId` |
+| PATCH | `/users/me/:id` | user | Self-update (name/email/DoB/language) — `:id` is ignored, uses `req.userId`. Unsupported `language` → 400 `invalid_language` |
 
 ### 5.3 Listings — [routes/listing.routes.js](routes/listing.routes.js)
 | Method | Path | Auth | Purpose |

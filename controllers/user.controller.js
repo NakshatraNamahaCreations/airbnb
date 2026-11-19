@@ -6,6 +6,7 @@ import Listing from '../models/listing.model.js';
 import Wishlist from '../models/wishlist.model.js';
 import Favorite from '../models/favorite.model.js';
 import { PLACEHOLDER_IMAGE } from '../config/stockImages.js';
+import { LANGUAGES } from '../constants/enums.js';
 
 
 
@@ -122,6 +123,15 @@ const normalizeData = (data = {}) => {
     if (dob < cutoff100) throw new Error('must_be_100_or_younger');     // age > 100
 
     out.dateOfBirth = d.toISOString(); // or store as Date
+  }
+
+  if (data.language !== undefined) {
+    if (!LANGUAGES.includes(data.language)) {
+      const err = new Error('invalid_language');
+      err.statusCode = 400;
+      throw err;
+    }
+    out.language = data.language;
   }
 
   return out;
@@ -324,7 +334,7 @@ const updateMe = asynchandler(async(req, res) => {
 
 
   // whitelist updatable fields for self-service
-  const allowed = ['name', 'email', 'dateOfBirth'];
+  const allowed = ['name', 'email', 'dateOfBirth', 'language'];
   // const $set = {};
   // for (const k of allowed) {
   //   if (req.body[k] !== undefined) $set[k] = req.body[k];
@@ -347,7 +357,7 @@ const updateMe = asynchandler(async(req, res) => {
     userId,
     { $set },
     { new: true, runValidators: true, lean: true },
-  ).select('name email dateOfBirth phone roles hostProfile.status hostProfile.isHost');
+  ).select('name email dateOfBirth phone roles language hostProfile.status hostProfile.isHost');
 
   return res.json({ data: updated });
 });

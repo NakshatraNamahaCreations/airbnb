@@ -4,6 +4,7 @@ import OtpSession from '../models/otpSession.model.js';
 import User from '../models/user.model.js';
 import { generateToken } from '../utils/createToken.js';
 import { sendOtpSms } from '../utils/sendOtpSms.js';
+import { LANGUAGES } from '../constants/enums.js';
 
 const OTP_LEN = 6;
 const OTP_TTL_MIN = 10;       // dev TTL
@@ -145,6 +146,7 @@ const verifyOtp = async(req, res) => {
         dateOfBirth: existing.dateOfBirth || '',
         phone: existing.phone,
         roles: existing.roles || [],
+        language: existing.language || 'en',
       };
 
       const token = generateToken(existing._id, existing.roles, existing.email);
@@ -185,6 +187,8 @@ const verifyOtp = async(req, res) => {
 const registerUser = async(req, res) => {
   try {
     const { sessionId, name, dateOfBirth, email } = req.body || {};
+    // Optional; anything unsupported falls back to English.
+    const language = LANGUAGES.includes(req.body?.language) ? req.body.language : 'en';
     const phone = normalizePhone(req.body?.phone);
     if (!sessionId || !phone || !name || !dateOfBirth || !email) {
       return res.status(422).json({ message: 'sessionId, phone, name, dateOfBirth, email required' });
@@ -215,6 +219,7 @@ const registerUser = async(req, res) => {
             dateOfBirth: existing.dateOfBirth || '',
             phone: existing.phone,
             roles: existing.roles || [],
+            language: existing.language || 'en',
           },
         },
       });
@@ -225,6 +230,7 @@ const registerUser = async(req, res) => {
       name,
       email,
       dateOfBirth,
+      language,
       roles: ['guest'],
       hostProfile: { isHost: false, status: 'pending', listings: [], documents: [] },
     });
@@ -244,6 +250,7 @@ const registerUser = async(req, res) => {
           dateOfBirth: created.dateOfBirth,
           phone: created.phone,
           roles: created.roles,
+          language: created.language,
         },
       },
     });
