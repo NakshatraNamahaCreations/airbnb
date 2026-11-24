@@ -1,9 +1,9 @@
 import rateLimit from "express-rate-limit";
 
-// Limits OTP send endpoint to 5 requests per 15 minutes per IP
+// Limits OTP send + verify endpoints to 20 requests per 10 minutes per IP
 const otpSendLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 5,
+  windowMs: 10 * 60 * 1000,
+  max: 20,
   standardHeaders: true,
   legacyHeaders: false
 });
