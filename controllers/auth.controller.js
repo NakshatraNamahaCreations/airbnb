@@ -5,6 +5,7 @@ import User from '../models/user.model.js';
 import { generateToken } from '../utils/createToken.js';
 import { sendOtpSms } from '../utils/sendOtpSms.js';
 import { LANGUAGES } from '../constants/enums.js';
+import { releaseIfDeleted, findEmailOwner } from '../services/userStatus.service.js';
 
 const OTP_LEN = 6;
 const OTP_TTL_MIN = 10;       // dev TTL
@@ -19,6 +20,23 @@ const REVIEW_OTPS = {
 
 const generateOtp = () => String(Math.floor(10 ** (OTP_LEN - 1) + Math.random() * 9 * 10 ** (OTP_LEN - 1)));
 const minutesFromNow = (m) => new Date(Date.now() + m * 60 * 1000);
+
+/**
+ * The account that owns this phone for login purposes. Deleted accounts never
+ * count (their phone is released), so the person can register again.
+ */
+const findLoginAccount = async (phone) => {
+  const user = await User.findOne({ phone }).lean();
+  if (!user) return null;
+  if (user.status === 'deleted') {
+    await releaseIfDeleted(user);
+    return null;
+  }
+  return user;
+};
+
+const suspendedResponse = (res) =>
+  res.status(403).json({ ok: false, code: 'user_suspended', message: 'user_suspended' });
 
 const normalizePhone = (phone) => phone?.replace(/\s+/g, '') || '';
 const normalizeIndianMobile = (raw) => {
@@ -67,7 +85,15 @@ const startOtp = async(req, res) => {
     });
 
     if (!isReviewPhone) {
-      await sendOtpSms(phone, otp);
+      try {
+        await sendOtpSms(phone, otp);
+      } catch (smsErr) {
+        // SMS provider down or timing out: say so instead of a generic 500,
+        // and drop the session since its OTP never reached the user.
+        await OtpSession.updateOne({ sessionId }, { $set: { status: 'expired' } });
+        console.error('startOtp sms error:', smsErr.message);
+        return res.status(503).json({ ok: false, code: 'sms_unavailable', message: 'sms_unavailable' });
+      }
     }
 
     const payload = { sessionId, expiresInMinutes: OTP_TTL_MIN };
@@ -136,7 +162,11 @@ const verifyOtp = async(req, res) => {
       { $set: { status: 'verified', verifiedAt: new Date() } },
     );
 
-    const existing = await User.findOne({ phone }).lean();
+    const existing = await findLoginAccount(phone);
+
+    if (existing?.status === 'suspended') {
+      return suspendedResponse(res);
+    }
 
     if (existing) {
       const user = {
@@ -149,7 +179,7 @@ const verifyOtp = async(req, res) => {
         language: existing.language || 'en',
       };
 
-      const token = generateToken(existing._id, existing.roles, existing.email);
+      const token = generateToken(existing._id, existing.roles, existing.email, existing.tokenVersion ?? 0);
       return res.status(200).json({ data: { token, isNew: false, user } });
     }
 
@@ -202,11 +232,14 @@ const registerUser = async(req, res) => {
       return res.status(400).json({ ok: false, message: 'session_expired' });
     }
 
-    const existing = await User.findOne({ phone }).lean();
+    const existing = await findLoginAccount(phone);
+    if (existing?.status === 'suspended') {
+      return suspendedResponse(res);
+    }
     if (existing) {
       // consume session anyway to avoid reuse
       await OtpSession.updateOne({ _id: sess._id }, { $set: { status: 'consumed' } });
-      const token = generateToken(existing._id, existing.roles, existing.email);
+      const token = generateToken(existing._id, existing.roles, existing.email, existing.tokenVersion ?? 0);
       return res.status(200).json({
         data: {
           token,
@@ -225,6 +258,11 @@ const registerUser = async(req, res) => {
       });
     }
 
+    // Email must not belong to another active or suspended account.
+    if (await findEmailOwner(email)) {
+      return res.status(409).json({ ok: false, code: 'email_in_use', message: 'email_in_use' });
+    }
+
     const created = await User.create({
       phone,
       name,
@@ -238,7 +276,7 @@ const registerUser = async(req, res) => {
     // mark session consumed
     await OtpSession.updateOne({ _id: sess._id }, { $set: { status: 'consumed' } });
 
-    const token = generateToken(created._id, created.roles, created.email);
+    const token = generateToken(created._id, created.roles, created.email, created.tokenVersion ?? 0);
     return res.status(201).json({
       data: {
         token,
@@ -255,6 +293,12 @@ const registerUser = async(req, res) => {
       },
     });
   } catch (err) {
+    // Lost a race with another signup using the same phone/email.
+    if (err?.code === 11000) {
+      const field = Object.keys(err.keyPattern || {})[0];
+      const code = field === 'email' ? 'email_in_use' : 'phone_in_use';
+      return res.status(409).json({ ok: false, code, message: code });
+    }
     console.error('createUser error:', err);
     return res.status(500).json({ ok: false, message: 'internal_error' });
   }

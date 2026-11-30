@@ -79,7 +79,19 @@ const userSchema = mongoose.Schema(
     },
     suspendedAt: { type: Date },
     suspensionReason: { type: String },
-    
+
+    // Bumped on suspend / delete; tokens carry the value
+    // they were issued with, so older tokens stop working immediately.
+    tokenVersion: { type: Number, default: 0 },
+
+    // Deletion is soft. On delete, `phone`/`email` are replaced with tombstone
+    // values so the same number and email can register a fresh account; the
+    // originals are kept here for support and audit.
+    deletedAt: { type: Date },
+    deletedBy: { type: String, enum: ['self', 'admin'] },
+    deletedPhone: { type: String },
+    deletedEmail: { type: String },
+
     profile: {
       age: { type: Number },
       gender: { type: String },

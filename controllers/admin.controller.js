@@ -15,6 +15,7 @@ import { generateAdminToken } from '../utils/createToken.js';
 import { parsePagination, buildPaginationMeta } from '../utils/pagination.js';
 import { writeAudit } from '../utils/auditLogger.js';
 import razorpayService from '../services/razorpay.service.js';
+import { markUserDeleted, markUserSuspended, releaseIfDeleted, findEmailOwner } from '../services/userStatus.service.js';
 
 const isOid = (s) => mongoose.Types.ObjectId.isValid(s);
 
@@ -188,6 +189,8 @@ const getAllUsers = async (req, res) => {
         { name:  { $regex: q, $options: 'i' } },
         { email: { $regex: q, $options: 'i' } },
         { phone: { $regex: q, $options: 'i' } },
+        { deletedPhone: { $regex: q, $options: 'i' } },
+        { deletedEmail: { $regex: q, $options: 'i' } },
       ];
     }
     if (req.query.role) filter.roles = req.query.role;
@@ -239,11 +242,46 @@ const updateUser = async (req, res) => {
     const updates = {};
     for (const k of allowed) if (req.body[k] !== undefined) updates[k] = req.body[k];
 
-    if (updates.status === 'suspended' && !updates.suspendedAt) {
-      updates.suspendedAt = new Date();
+    const current = await User.findById(id).select('status').lean();
+    if (!current) return res.status(404).json({ message: 'user not found' });
+    // A deleted account has released its phone/email (they may already belong
+    // to a new account), so it cannot be edited or brought back.
+    if (current.status === 'deleted') {
+      return res.status(409).json({ code: 'user_deleted', message: 'Deleted accounts cannot be edited or reactivated' });
     }
 
-    const user = await User.findByIdAndUpdate(id, { $set: updates }, { new: true, runValidators: true });
+    if (updates.email !== undefined && await findEmailOwner(updates.email, id)) {
+      return res.status(409).json({ code: 'email_in_use', message: 'email already used by another user' });
+    }
+
+    // Status changes go through the same paths as the dedicated endpoints so
+    // sessions are revoked and identifiers released consistently.
+    const nextStatus = updates.status;
+    delete updates.status;
+    if (nextStatus === 'deleted') {
+      if (Object.keys(updates).length) await User.updateOne({ _id: id }, { $set: updates }, { runValidators: true });
+      const user = await markUserDeleted(id, { by: 'admin' });
+      await writeAudit(req, { action: 'user.delete', target: { model: 'User', id } });
+      return res.status(200).json({ message: 'updated', data: user });
+    }
+
+    const $unset = {};
+    if (nextStatus === 'active') {
+      updates.status = 'active';
+      $unset.suspendedAt = '';
+      if (updates.suspensionReason === undefined) $unset.suspensionReason = '';
+    }
+    const becomingSuspended = nextStatus === 'suspended' && current.status !== 'suspended';
+    if (nextStatus === 'suspended') {
+      updates.status = 'suspended';
+      if (becomingSuspended) updates.suspendedAt = new Date();
+    }
+
+    const ops = { $set: updates };
+    if (Object.keys($unset).length) ops.$unset = $unset;
+    if (becomingSuspended) ops.$inc = { tokenVersion: 1 };
+
+    const user = await User.findByIdAndUpdate(id, ops, { new: true, runValidators: true });
     if (!user) return res.status(404).json({ message: 'user not found' });
 
     await writeAudit(req, { action: 'user.update', target: { model: 'User', id }, payload: { fields: Object.keys(updates) } });
@@ -258,11 +296,12 @@ const suspendUser = async (req, res) => {
     const { id } = req.params;
     if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
     const { reason } = req.body || {};
-    const user = await User.findByIdAndUpdate(
-      id,
-      { $set: { status: 'suspended', suspendedAt: new Date(), suspensionReason: reason || '' } },
-      { new: true },
-    );
+    const current = await User.findById(id).select('status').lean();
+    if (!current) return res.status(404).json({ message: 'user not found' });
+    if (current.status === 'deleted') {
+      return res.status(409).json({ code: 'user_deleted', message: 'Deleted accounts cannot be suspended' });
+    }
+    const user = await markUserSuspended(id, reason);
     if (!user) return res.status(404).json({ message: 'user not found' });
     await writeAudit(req, { action: 'user.suspend', target: { model: 'User', id }, payload: { reason } });
     return res.status(200).json({ message: 'user suspended', data: user });
@@ -275,12 +314,19 @@ const activateUser = async (req, res) => {
   try {
     const { id } = req.params;
     if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    const user = await User.findByIdAndUpdate(
-      id,
+    // Deleted accounts stay deleted: their phone/email were released and may
+    // already belong to a new account.
+    const user = await User.findOneAndUpdate(
+      { _id: id, status: { $ne: 'deleted' } },
       { $set: { status: 'active' }, $unset: { suspendedAt: '', suspensionReason: '' } },
       { new: true },
     );
-    if (!user) return res.status(404).json({ message: 'user not found' });
+    if (!user) {
+      const exists = await User.exists({ _id: id });
+      return exists
+        ? res.status(409).json({ code: 'user_deleted', message: 'Deleted accounts cannot be reactivated' })
+        : res.status(404).json({ message: 'user not found' });
+    }
     await writeAudit(req, { action: 'user.activate', target: { model: 'User', id } });
     return res.status(200).json({ message: 'user activated', data: user });
   } catch (err) {
@@ -292,7 +338,7 @@ const deleteUser = async (req, res) => {
   try {
     const { id } = req.params;
     if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    const user = await User.findByIdAndUpdate(id, { $set: { status: 'deleted' } }, { new: true });
+    const user = await markUserDeleted(id, { by: 'admin' });
     if (!user) return res.status(404).json({ message: 'user not found' });
     await writeAudit(req, { action: 'user.delete', target: { model: 'User', id } });
     return res.status(200).json({ message: 'user deleted (soft)', data: user });
@@ -328,7 +374,9 @@ const createHost = async (req, res) => {
       return res.status(422).json({ message: 'invalid dateOfBirth' });
     }
 
-    const existing = await User.findOne({ $or: [{ phone: normalizedPhone }, { email: normalizedEmail }] }).lean();
+    const findOwner = () => User.findOne({ $or: [{ phone: normalizedPhone }, { email: normalizedEmail }] }).lean();
+    let existing = await findOwner();
+    if (existing && await releaseIfDeleted(existing)) existing = await findOwner();
     if (existing) {
       return res.status(409).json({
         message: 'user with this phone or email already exists. Use /admin/users/:id/upgrade-to-host instead.',
@@ -379,7 +427,7 @@ const updateHost = async (req, res) => {
         return res.status(422).json({ message: 'invalid email' });
       }
       const dup = await User.findOne({ email: normalizedEmail, _id: { $ne: id } }).lean();
-      if (dup) return res.status(409).json({ message: 'email already used by another user' });
+      if (dup && !(await releaseIfDeleted(dup))) return res.status(409).json({ message: 'email already used by another user' });
       updates.email = normalizedEmail;
     }
 
@@ -389,7 +437,7 @@ const updateHost = async (req, res) => {
         return res.status(422).json({ message: 'invalid Indian mobile number' });
       }
       const dup = await User.findOne({ phone: normalizedPhone, _id: { $ne: id } }).lean();
-      if (dup) return res.status(409).json({ message: 'phone already used by another user' });
+      if (dup && !(await releaseIfDeleted(dup))) return res.status(409).json({ message: 'phone already used by another user' });
       updates.phone = normalizedPhone;
     }
 

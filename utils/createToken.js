@@ -1,11 +1,12 @@
 import jwt from 'jsonwebtoken';
 
-const generateToken = (userId, userRoles, email) => {
+const generateToken = (userId, userRoles, email, tokenVersion = 0) => {
 
   const token = jwt.sign({
     userId,
     userRoles,  // Include user role for authorization in other services
     email,     // Optional, can be helpful in logs or dashboards
+    tv: tokenVersion, // must match User.tokenVersion (see authenticate)
   }, process.env.JWT_SECRET, {
     expiresIn: '30d',
   });

@@ -7,6 +7,7 @@ import Wishlist from '../models/wishlist.model.js';
 import Favorite from '../models/favorite.model.js';
 import { PLACEHOLDER_IMAGE } from '../config/stockImages.js';
 import { LANGUAGES } from '../constants/enums.js';
+import { markUserDeleted, findEmailOwner } from '../services/userStatus.service.js';
 
 
 
@@ -351,6 +352,10 @@ const updateMe = asynchandler(async(req, res) => {
     return res.status(200).json({ message: 'no_changes' });
   }
 
+  if ($set.email && await findEmailOwner($set.email, userId)) {
+    return res.status(409).json({ code: 'email_in_use', message: 'email_in_use' });
+  }
+
   // phone/roles/host status should NOT be editable here
   const updated = await User.findByIdAndUpdate(
     // req.user._id,
@@ -382,4 +387,15 @@ const updateUser = asynchandler(async(req, res) => {
   return res.json({ ok: true, user: { id: String(user._id), ...user } });
 });
 
-export { getMe, updateMe, myWishlist, updateUser, becomeHost };
+/**
+ * DELETE /users/me — the user deletes their own account. Soft delete: the
+ * account is marked deleted, every session is revoked, and the phone/email
+ * are released so they can be used to register again.
+ */
+const deleteMe = asynchandler(async(req, res) => {
+  const user = await markUserDeleted(req.userId, { by: 'self' });
+  if (!user) throw new NotFoundError('User not found');
+  return res.status(200).json({ message: 'account_deleted' });
+});
+
+export { getMe, updateMe, myWishlist, updateUser, becomeHost, deleteMe };

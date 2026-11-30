@@ -4,6 +4,16 @@ import User from "../models/user.model.js";
 import Admin from "../models/admin.model.js";
 import asyncHandler from "./asyncHandler.js";
 
+// Why a user token may not be used: suspended/deleted account, or a token
+// issued before the last suspend/delete (tokenVersion bump). Tokens from
+// before tokenVersion existed carry no `tv` and count as version 0.
+const userTokenBlock = (user, decoded) => {
+  if (user.status === 'suspended') return { status: 403, code: 'user_suspended' };
+  if (user.status === 'deleted') return { status: 403, code: 'user_deleted' };
+  if ((decoded.tv ?? 0) !== (user.tokenVersion ?? 0)) return { status: 401, code: 'session_revoked' };
+  return null;
+};
+
 const authenticate = asyncHandler(async (req, res, next) => {
   const header = req.get("authorization") || "";
   const [scheme, token] = header.split(" ");
@@ -19,11 +29,9 @@ const authenticate = asyncHandler(async (req, res, next) => {
       throw new AuthError("User not found");
     }
 
-    if (user.status === 'suspended') {
-      return res.status(403).json({ code: 'user_suspended', message: 'Account suspended' });
-    }
-    if (user.status === 'deleted') {
-      return res.status(403).json({ code: 'user_deleted', message: 'Account no longer exists' });
+    const block = userTokenBlock(user, decoded);
+    if (block) {
+      return res.status(block.status).json({ code: block.code, message: block.code });
     }
 
     req.user = user;
@@ -128,11 +136,9 @@ const authenticateAny = asyncHandler(async (req, res, next) => {
   // Fall through to user
   const user = await User.findById(decoded.userId);
   if (user) {
-    if (user.status === "suspended") {
-      return res.status(403).json({ code: "user_suspended" });
-    }
-    if (user.status === "deleted") {
-      return res.status(403).json({ code: "user_deleted" });
+    const block = userTokenBlock(user, decoded);
+    if (block) {
+      return res.status(block.status).json({ code: block.code, message: block.code });
     }
     req.user = user;
     req.userId = user._id;
