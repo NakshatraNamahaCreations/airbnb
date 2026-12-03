@@ -1,5 +1,6 @@
 import axios from "axios";
 import User from "../models/user.model.js";
+import { findAadhaarOwner } from "../services/aadhaarGuard.service.js";
 
 
 const generateKycToken = async (req, res) => {
@@ -268,10 +269,24 @@ const meonCallback = async (req, res) => {
       nameOnPan: kycData?.name_on_pan || "",
     };
 
+    // One Aadhaar = one account: if another active account is already
+    // verified with this Aadhaar, don't verify this one (and don't keep this
+    // Aadhaar's details on it).
+    const owner = await findAadhaarOwner(aadhaar, user._id);
+    if (owner) {
+      console.log("KYC blocked: Aadhaar already verified on another account");
+      if (!user.meonKyc) user.meonKyc = {};
+      user.meonKyc.status = "failed";
+      user.meonKyc.failureReason = "aadhaar_in_use";
+      await user.save();
+      return res.status(409).json({ code: "aadhaar_in_use", message: "aadhaar_in_use" });
+    }
+
 user.aadhaar=true;
     // Update user
     user.meonKyc = {
-      ...user.meonKyc,  
+      ...user.meonKyc,
+      failureReason: undefined,
       aadhaar,
       pan,
       kycData,          // full response for audit/log

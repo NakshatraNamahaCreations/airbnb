@@ -53,6 +53,7 @@ const MeonKycSchema = new mongoose.Schema(
     pan: PanSchema,
     lastResponse: Object, // raw data from Meon
     completedAt: Date,
+    failureReason: { type: String }, // e.g. 'aadhaar_in_use'
   },
   {
     _id: false,
