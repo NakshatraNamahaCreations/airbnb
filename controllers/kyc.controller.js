@@ -1,6 +1,6 @@
 import axios from "axios";
 import User from "../models/user.model.js";
-import { findAadhaarOwner } from "../services/aadhaarGuard.service.js";
+import { findAadhaarOwner, claimAadhaar, releaseAadhaarClaim } from "../services/aadhaarGuard.service.js";
 
 
 const generateKycToken = async (req, res) => {
@@ -273,7 +273,10 @@ const meonCallback = async (req, res) => {
     // verified with this Aadhaar, don't verify this one (and don't keep this
     // Aadhaar's details on it).
     const owner = await findAadhaarOwner(aadhaar, user._id);
-    if (owner) {
+    // Reserve the Aadhaar atomically, so two accounts verifying at the same
+    // moment can't both get through.
+    const claim = owner ? { ok: false } : await claimAadhaar(user._id, aadhaar);
+    if (owner || !claim.ok) {
       console.log("KYC blocked: Aadhaar already verified on another account");
       if (!user.meonKyc) user.meonKyc = {};
       user.meonKyc.status = "failed";
@@ -295,7 +298,13 @@ user.aadhaar=true;
       updatedAt: new Date(),
     };
 
-    await user.save();
+    try {
+      await user.save();
+    } catch (saveErr) {
+      // Not verified after all: give the Aadhaar back.
+      if (claim.key) await releaseAadhaarClaim(user._id, claim.key);
+      throw saveErr;
+    }
 
 
 

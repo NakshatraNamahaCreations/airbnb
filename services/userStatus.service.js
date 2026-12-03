@@ -1,4 +1,5 @@
 import User from '../models/user.model.js';
+import KycIdentity from '../models/kycIdentity.model.js';
 
 /**
  * Account status rules (active / suspended / deleted):
@@ -44,11 +45,15 @@ const markUserDeleted = async (userId, { by }) => {
     $set.email = tombstone(user._id, user.email);
   }
 
-  return User.findByIdAndUpdate(
+  const updated = await User.findByIdAndUpdate(
     userId,
     { $set, $unset, $inc: { tokenVersion: 1 } },
     { new: true },
   );
+  // Deleting also releases the account's verified Aadhaar, so the same
+  // person can verify a fresh registration (one Aadhaar = one active account).
+  await KycIdentity.deleteMany({ user: userId });
+  return updated;
 };
 
 /** Suspend a user and revoke their sessions. */
