@@ -8,6 +8,7 @@ import Favorite from '../models/favorite.model.js';
 import { PLACEHOLDER_IMAGE } from '../config/stockImages.js';
 import { LANGUAGES } from '../constants/enums.js';
 import { markUserDeleted, findEmailOwner } from '../services/userStatus.service.js';
+import { publicUrlFor } from '../config/s3Client.js';
 
 
 
@@ -346,9 +347,23 @@ const updateMe = asynchandler(async(req, res) => {
   const raw = pick(req.body, allowed);
   
   const $set = normalizeData(raw);
+  const $unset = {};
+
+  // Profile photo: "" / null removes it; otherwise it must be an image this
+  // user uploaded via POST /uploads/me/avatar (their own avatar_ files).
+  if (req.body.profileImage !== undefined) {
+    const img = req.body.profileImage;
+    if (img === null || img === '') {
+      $unset.profileImage = 1;
+    } else if (typeof img === 'string' && img.startsWith(publicUrlFor(`listings/user/${userId}/avatar_`))) {
+      $set.profileImage = img;
+    } else {
+      return res.status(400).json({ code: 'invalid_profile_image', message: 'invalid_profile_image' });
+    }
+  }
 
 
-  if (Object.keys($set).length === 0) {
+  if (Object.keys($set).length === 0 && Object.keys($unset).length === 0) {
     return res.status(200).json({ message: 'no_changes' });
   }
 
@@ -360,9 +375,9 @@ const updateMe = asynchandler(async(req, res) => {
   const updated = await User.findByIdAndUpdate(
     // req.user._id,
     userId,
-    { $set },
+    { $set, ...(Object.keys($unset).length ? { $unset } : {}) },
     { new: true, runValidators: true, lean: true },
-  ).select('name email dateOfBirth phone roles language hostProfile.status hostProfile.isHost');
+  ).select('name email dateOfBirth phone roles language profileImage hostProfile.status hostProfile.isHost');
 
   return res.json({ data: updated });
 });

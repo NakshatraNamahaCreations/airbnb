@@ -100,6 +100,7 @@ const userSchema = mongoose.Schema(
     },
     preferences: { type: Map, of: String, default: {} }, // guest personal prefs
     language: { type: String, enum: LANGUAGES, default: 'en' }, // app UI language
+    profileImage: { type: String }, // profile photo URL (S3), same on every device
     recentlyViewed: [
       {
         listing: { type: mongoose.Schema.Types.ObjectId, ref: "Listing" },

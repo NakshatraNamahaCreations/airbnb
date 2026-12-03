@@ -36,13 +36,19 @@ const createWishlist = async(req, res) => {
         throw new NotFoundError('Listing doesn\'t exist');
       }
 
-      const favorite = new Favorite({
-        user: userId,
-        listing,
-        wishlist: wishlist._id,
-      });
+      // A listing is saved once per user: skip if it is already in another
+      // collection, so it never appears twice.
+      const alreadySaved = await Favorite.exists({ listing: listingId, user: userId });
 
-      await favorite.save({ session });
+      if (!alreadySaved) {
+        const favorite = new Favorite({
+          user: userId,
+          listing,
+          wishlist: wishlist._id,
+        });
+
+        await favorite.save({ session });
+      }
     }
 
     await session.commitTransaction();
@@ -244,8 +250,9 @@ const toggleWishlist = asyncHandler(async(req, res) => {
   const favorite = await Favorite.findOne({ listing: listingId, user: userId });
 
   if (favorite) {
-    // If it exists, remove it
-    await Favorite.deleteOne({ _id: favorite._id });
+    // If it exists, remove it (every copy, so the heart really clears even
+    // for listings saved twice before duplicates were prevented)
+    await Favorite.deleteMany({ listing: listingId, user: userId });
     return res.status(200).json({
       message: 'Favorite removed from wishlist',
       data: favorite,
