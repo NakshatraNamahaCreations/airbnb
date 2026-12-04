@@ -29,12 +29,21 @@ const markUserDeleted = async (userId, { by }) => {
 
   // `by` is unknown when releasing an account deleted before this existed;
   // leave deletedBy/deletedAt empty then rather than guess.
-  const $set = { status: 'deleted' };
+  // Deleting also wipes all Aadhaar / PAN / face verification data, so a
+  // fresh registration starts KYC from scratch.
+  const $set = {
+    status: 'deleted',
+    aadhaar: false,
+    face: false,
+    faceUrl: '',
+    faceMatchPercent: 0,
+    meonKyc: { status: 'not_started' },
+  };
   if (by) {
     $set.deletedBy = by;
     $set.deletedAt = new Date();
   }
-  const $unset = { suspendedAt: '', suspensionReason: '' };
+  const $unset = { suspendedAt: '', suspensionReason: '', faceTxnId: '', faceStartedAt: '' };
 
   if (user.phone && !isTombstoned(user.phone)) {
     $set.deletedPhone = user.phone;

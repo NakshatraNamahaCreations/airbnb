@@ -97,10 +97,17 @@ export async function claimAadhaar(userId, aadhaar) {
   if (!existing) return claimAadhaar(userId, aadhaar); // released meanwhile
   if (String(existing.user) === String(userId)) return { ok: true, key };
 
-  const holder = await User.findById(existing.user).select('status').lean();
-  if (holder && holder.status !== 'deleted') return { ok: false, key };
+  // The row still counts only while its account is active AND Aadhaar
+  // verified. A row whose account was deleted, removed, or had its KYC reset
+  // (also by hand in the database) is stale. A brand-new row (< 5 min) is
+  // kept even if the account isn't marked verified yet: that verification
+  // may still be finishing.
+  const holder = await User.findById(existing.user).select('status aadhaar').lean();
+  const fresh = Date.now() - new Date(existing.updatedAt || existing.createdAt || 0).getTime() < 5 * 60 * 1000;
+  const stillHolds = holder && holder.status !== 'deleted' && (holder.aadhaar === true || fresh);
+  if (stillHolds) return { ok: false, key };
 
-  // Stale row of a deleted account: take it over (only if still theirs).
+  // Stale row: take it over (only if still theirs).
   const taken = await KycIdentity.findOneAndUpdate(
     { _id: existing._id, user: existing.user },
     { $set: { user: userId } },

@@ -64,21 +64,32 @@ const stripDataUriPrefix = (val) => {
  * Decide whether a face capture counts as verified, from Meon's export envelope
  * `{ code, status, success, msg, data: { image, faces_matched?, face_match_percentage? } }`.
  *
- * A true biometric match always passes. When no Aadhaar reference photo is
- * available, Meon does a capture-only (no `faces_matched`); we accept a
- * successful capture (export success + an image) as verified.
+ * Verified ONLY when Meon says the selfie matches the account's Aadhaar photo
+ * (`faces_matched === true`) and, if FACE_MATCH_MIN_PERCENT is set, the match
+ * percentage reaches it. A capture that doesn't match (someone else's face)
+ * is never verified.
  */
-const resolveFaceVerification = (exportEnvelope) => {
+/**
+ * Filter for "[userId] started this face verification": started within the
+ * last hour, and for transaction [transactionId] when we recorded its id.
+ */
+const startedFaceCheck = (userId, transactionId) => ({
+  _id: userId,
+  faceStartedAt: { $gte: new Date(Date.now() - 60 * 60 * 1000) },
+  $or: [{ faceTxnId: String(transactionId) }, { faceTxnId: { $exists: false } }],
+});
+
+export const resolveFaceVerification = (exportEnvelope) => {
   const envelope = exportEnvelope || {};
   const result = envelope.data || {};
   const matched = result.faces_matched === true;
-  const exportSucceeded =
-    envelope.success === true || /success/i.test(String(envelope.status || ""));
-  const hasImage = !!result.image;
+  const matchPercent = Number(result.face_match_percentage || 0);
+  const minPercent = Number(process.env.FACE_MATCH_MIN_PERCENT || 0);
   return {
-    verified: matched || (exportSucceeded && hasImage),
+    verified: matched && matchPercent >= minPercent,
+    matched,
     faceUrl: result.image || "",
-    matchPercent: Number(result.face_match_percentage || 0),
+    matchPercent,
   };
 };
 
@@ -112,8 +123,14 @@ export const initiateKycForFaceToken = async (req, res) => {
       req.body?.state ||
       crypto.randomBytes(16).toString("hex");
 
+    // Face verification compares the selfie with this account's own Aadhaar
+    // photo, so Aadhaar must be verified first and its photo available.
+    if (user.aadhaar !== true) {
+      return res.status(400).json({ code: "aadhaar_required", message: "aadhaar_required" });
+    }
+
     // Aadhaar / DigiLocker photo URL to match against selfie
-    const imageToBeMatch = user?.meonKyc?.aadhaar.aadharImage;
+    const imageToBeMatch = user?.meonKyc?.aadhaar?.aadharImage;
 
     // OPTIONAL: if you want to control via request, send { use_base64: true/false }
     const useBase64 = req.body?.use_base64 !== false; // default true
@@ -148,20 +165,22 @@ export const initiateKycForFaceToken = async (req, res) => {
 
     const redirectUrl1 = `${process.env.MEON_FACE_REDIRECT_URL}?userId=${userId}`;
 
-    // Only ask Meon to match when we actually have an Aadhaar reference photo.
-    // Otherwise do a capture-only (a match against an empty image silently
-    // returns no result and leaves the user un-verified).
+    // Without the Aadhaar photo there is nothing to compare the face with,
+    // so don't start (a capture-only would prove nothing).
     const hasReference =
       typeof imageToSend === "string" && imageToSend.trim().length > 20;
+    if (!hasReference) {
+      return res.status(400).json({ code: "aadhaar_photo_missing", message: "aadhaar_photo_missing" });
+    }
 
     const payload = {
       check_location: false,
       capture_video: false,
-      match_face: hasReference,
+      match_face: true,
       read_script: false,
       text_script: false,
       video_time: false,
-      ...(hasReference ? { image_to_be_match: imageToSend } : {}),
+      image_to_be_match: imageToSend,
       redirect_url: redirectUrl1,
     };
 
@@ -193,6 +212,15 @@ export const initiateKycForFaceToken = async (req, res) => {
       initiateRes?.data?.data?.capture_url ||
       initiateRes?.data?.capture_url ||
       null;
+
+    // The result is only accepted for this user, within an hour, and for this
+    // transaction when Meon gave us its id.
+    await User.updateOne(
+      { _id: userId },
+      transactionId
+        ? { $set: { faceStartedAt: new Date(), faceTxnId: String(transactionId) } }
+        : { $set: { faceStartedAt: new Date() }, $unset: { faceTxnId: "" } },
+    );
 
     // Save mapping (state -> transactionId)
     saveStateTxn(state, {
@@ -279,16 +307,19 @@ export const webhookapi = async (req, res) => {
       timeout: 60000,
     });
 
-    // 3) update user — a real match passes; otherwise a successful capture does.
-    const { verified, faceUrl, matchPercent } = resolveFaceVerification(exportRes?.data);
-    const updatedUser = await User.findByIdAndUpdate(
-      userId,
+    // 3) update the user who started THIS transaction (the userId in the URL
+    //    must belong to it), and only verify on a real face match.
+    const { verified, matched, faceUrl, matchPercent } = resolveFaceVerification(exportRes?.data);
+    console.log(`IPV result for user ${userId}: faces_matched=${matched}, match=${matchPercent}%, verified=${verified}`);
+    const updatedUser = await User.findOneAndUpdate(
+      startedFaceCheck(userId, transactionId),
       {
         $set: {
           face: verified,
           faceUrl,
           faceMatchPercent: matchPercent,
         },
+        $unset: { faceTxnId: "", faceStartedAt: "" },
       },
       { new: true, runValidators: true }
     );
@@ -298,6 +329,11 @@ export const webhookapi = async (req, res) => {
         success: false,
         message: "User not found",
       });
+    }
+
+    // Captured, but not the same person as on the account's Aadhaar.
+    if (!verified) {
+      return res.status(422).json({ code: "face_mismatch", message: "face_mismatch", matchPercent });
     }
 
     return res.status(200).json({
@@ -330,6 +366,10 @@ export const exportCapturedData = async (req, res) => {
     if (!transactionId) {
       return res.status(400).json({ message: "transaction_id is required" });
     }
+    // Only the face verification this user started can be applied to them.
+    if (!user || !(await User.exists(startedFaceCheck(userId, transactionId)))) {
+      return res.status(403).json({ code: "forbidden", message: "forbidden" });
+    }
 
     // 1) export token using transaction_id
     const exportTokenRes = await axios.post(
@@ -358,11 +398,14 @@ export const exportCapturedData = async (req, res) => {
       },
       timeout: 60000,
     });
-    // A real match passes; otherwise a successful capture does.
-    const { verified, faceUrl, matchPercent } = resolveFaceVerification(exportRes.data);
+    // Only a real match with the Aadhaar photo verifies.
+    const { verified, matched, faceUrl, matchPercent } = resolveFaceVerification(exportRes.data);
+    console.log(`IPV export for user ${userId}: faces_matched=${matched}, match=${matchPercent}%, verified=${verified}`);
     user.face = verified;
     user.faceUrl = faceUrl; // store captured image
     user.faceMatchPercent = matchPercent;
+    user.faceTxnId = undefined;
+    user.faceStartedAt = undefined;
 
     await user.save();
 

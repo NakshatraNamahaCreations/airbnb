@@ -124,6 +124,10 @@ const userSchema = mongoose.Schema(
     face: { type: Boolean, default: false },
     faceUrl: { type: String, default: "" },
     faceMatchPercent: { type: Number, default: 0 },
+    // Meon transaction of the face verification this user started; the
+    // result is only accepted for this transaction.
+    faceTxnId: { type: String },
+    faceStartedAt: { type: Date },
 
     // identity verifications
     meonKyc: { type: MeonKycSchema, default: () => ({}) },

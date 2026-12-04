@@ -277,7 +277,7 @@ const meonCallback = async (req, res) => {
     // moment can't both get through.
     const claim = owner ? { ok: false } : await claimAadhaar(user._id, aadhaar);
     if (owner || !claim.ok) {
-      console.log("KYC blocked: Aadhaar already verified on another account");
+      console.log(`KYC blocked for user ${user._id}: Aadhaar already verified on user ${owner?._id || "(claimed)"}`);
       if (!user.meonKyc) user.meonKyc = {};
       user.meonKyc.status = "failed";
       user.meonKyc.failureReason = "aadhaar_in_use";
