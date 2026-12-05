@@ -371,6 +371,45 @@ const cancelBookingByGuest = asyncHandler(async (req, res) => {
   });
 });
 
+/**
+ * GET /bookings/:bookingId/cancel-preview — what the guest would get back if
+ * they cancelled now (same rules as the cancel itself). Changes nothing.
+ */
+const cancelPreview = asyncHandler(async (req, res) => {
+  const { userId } = req;
+  const { bookingId } = req.params;
+
+  if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+    throw new ValidationError('VALIDATION', 'invalid bookingId');
+  }
+  const booking = await Booking.findById(bookingId).lean();
+  if (!booking) throw new NotFoundError('Booking not found');
+  if (String(booking.guestId) !== String(userId)) {
+    throw new ValidationError('FORBIDDEN', 'You cannot cancel this booking');
+  }
+  if (booking.status !== 'confirmed') {
+    throw new ValidationError('NOT_CANCELABLE', `Booking is in state ${booking.status}`);
+  }
+
+  const refund = refundPolicyService.computeRefund({
+    policy: booking.cancellationPolicy,
+    checkInDate: booking.checkInDate,
+    cancelledAt: new Date(),
+    subtotalPaise: booking.subtotalPaise || 0,
+    taxPaise: booking.taxPaise || 0,
+    serviceFeePaise: booking.serviceFeePaise || 0,
+  });
+
+  return res.status(200).json({
+    bookingId: String(booking._id),
+    amountPaid: booking.amountPaise || 0,
+    refundAmount: refund.totalRefundPaise,
+    refundCurrency: booking.currency,
+    refundEstimatedDays: '5 to 7 business days',
+    breakdown: refund,
+  });
+});
+
 /* -------------------------------------------------------------------------- */
 /* user-facing reads (scoped to caller)                                       */
 /* -------------------------------------------------------------------------- */
@@ -418,14 +457,29 @@ const bookingHistory = asyncHandler(async (req, res) => {
   const { userId } = req;
   const todayUtc = dayjs().utc().startOf('day').toDate();
 
+  // Upcoming = check-in today or later. Cancelled ones stay listed (with
+  // their refund) so the guest can see what happened to them.
   const upcoming = await Booking.find({
     guestId: userId,
-    status: 'confirmed',
+    status: { $in: ['confirmed', 'cancelled', 'cancelled_by_admin'] },
     checkInDate: { $gte: todayUtc },
   })
-    .populate('listingId', 'title imageUrls')
+    .populate({
+      path: 'listingId',
+      select: 'title imageUrls hostId',
+      populate: { path: 'hostId', select: 'name phone' },
+    })
     .sort({ checkInDate: 1, createdAt: 1 })
     .lean();
+
+  // How to reach the host: only for confirmed bookings, never the host's
+  // internal ids. A deleted host's released phone is not shown.
+  for (const b of upcoming) {
+    const host = b.listingId?.hostId;
+    const phone = host?.phone && !String(host.phone).startsWith('deleted_') ? String(host.phone) : '';
+    b.host = b.status === 'confirmed' && host ? { name: host.name || '', phone } : null;
+    if (b.listingId) delete b.listingId.hostId;
+  }
 
   const previous = await Booking.aggregate([
     {
@@ -519,6 +573,7 @@ export {
   createBookingOrder,
   verifyBookingPayment,
   cancelBookingByGuest,
+  cancelPreview,
   getAllBookings,
   getBookingById,
   bookingHistory,
