@@ -1,5 +1,6 @@
 // controllers/suggestions.controller.js
 import Suggestion from '../models/suggestion.model.js';
+import { escapeRegex } from '../utils/pagination.js';
 
 const pick = (obj, keys) =>
   keys.reduce((acc, k) => (obj[k] !== undefined ? (acc[k] = obj[k], acc) : acc), {});
@@ -39,12 +40,14 @@ const getSuggested = async(req, res, next) => {
     const { q, page = 1, limit = 20, isActive } = req.query;
 
     const filter = {};
-    if (q) filter.place = { $regex: q, $options: 'i' };
-    if (isActive !== undefined) filter.isActive = isActive === 'true';
+    if (q) filter.place = { $regex: escapeRegex(q), $options: 'i' };
+    // The app asks without isActive: it gets active destinations only.
+    if (isActive === 'true' || isActive === 'false') filter.isActive = isActive === 'true' ? { $ne: false } : false;
+    else if (isActive !== 'all') filter.isActive = { $ne: false };
 
     const skip = (Number(page) - 1) * Number(limit);
     const [items, total] = await Promise.all([
-      Suggestion.find(filter).sort({ createdAt: -1 }).skip(skip).limit(Number(limit)),
+      Suggestion.find(filter).sort({ order: 1, createdAt: -1, _id: -1 }).skip(skip).limit(Number(limit)),
       Suggestion.countDocuments(filter),
     ]);
 

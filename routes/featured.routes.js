@@ -1,6 +1,6 @@
 import express from 'express';
-import { authenticate, authenticateAdmin, authorizeRoles } from '../middlewares/authMiddleware.js';
-import { createFeatured, getFeatured, getFeaturedById } from '../controllers/featured.controller.js';
+// (No auth: the home screen loads featured areas before login too.)
+import { getFeatured, getFeaturedById } from '../controllers/featured.controller.js';
 
 const router = express.Router();
 
@@ -8,7 +8,7 @@ const router = express.Router();
 // router.use(authorizeRoles('admin'));
 
 
-router.post('/', authenticateAdmin, createFeatured);
+// Admins create and edit featured areas at /admin/featured-areas (validated, role-gated, audited).
 router.get('/', getFeatured);
 router.get('/:id', getFeaturedById);
 // router.put('/:id', updateFeatured);

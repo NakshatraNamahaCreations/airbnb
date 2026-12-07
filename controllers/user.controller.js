@@ -1,4 +1,6 @@
 import User from '../models/user.model.js';
+import settingsService from '../services/settings.service.js';
+import hostTaxProfile from '../services/hostTaxProfile.service.js';
 import { NotFoundError } from '../utils/error.js';
 import asynchandler from '../middlewares/asyncHandler.js';
 import { recentlyViewed } from './listing.controller.js';
@@ -16,6 +18,24 @@ const MIN_NAME_LEN = 3;
 
 
 
+/**
+ * The user as the app needs it: KYC documents and raw identity data stay on
+ * the server (the app only needs the verification status), and tax details
+ * are reduced to their masked summary.
+ */
+const withoutPrivateDetails = (user) => {
+  const out = { ...user };
+  if (out.meonKyc) {
+    const { status, completedAt, createdAt, updatedAt, failureReason } = out.meonKyc;
+    out.meonKyc = { status, completedAt, createdAt, updatedAt, failureReason };
+  }
+  if (out.hostProfile) {
+    const { tax, payoutDetails, ...rest } = out.hostProfile;
+    out.hostProfile = { ...rest, taxProfileComplete: hostTaxProfile.isComplete(out.hostProfile) };
+  }
+  return out;
+};
+
 const getMe = asynchandler(async(req, res) => {
   const { userId } = req;
 
@@ -26,7 +46,7 @@ const getMe = asynchandler(async(req, res) => {
   }
 
   return res.json({
-    data: user,
+    data: withoutPrivateDetails(user),
   });
 
 });
@@ -49,7 +69,7 @@ const becomeHost = asynchandler(async(req, res) => {
 
   // Already a host — no-op, return current state.
   if (user.roles?.includes('host')) {
-    return res.status(200).json({ data: user });
+    return res.status(200).json({ data: withoutPrivateDetails(user) });
   }
 
   // KYC gate: both Aadhaar and face must be verified.
@@ -60,6 +80,26 @@ const becomeHost = asynchandler(async(req, res) => {
     });
   }
 
+  // Plan gate: when the host plan is switched on, it must be active.
+  const settings = await settingsService.get();
+  if (settings.hostPlan.required) {
+    const missing = hostTaxProfile.missing(user.hostProfile);
+    if (missing.length > 0) {
+      return res.status(403).json({
+        code: 'tax_profile_required',
+        message: 'Add your tax and payout details before becoming a host.',
+        missing,
+      });
+    }
+    const until = user.hostProfile?.subscriptionActiveUntil;
+    if (!until || new Date(until) <= new Date()) {
+      return res.status(403).json({
+        code: 'subscription_required',
+        message: 'An active host plan is required to become a host.',
+      });
+    }
+  }
+
   const updated = await User.findByIdAndUpdate(
     userId,
     { $addToSet: { roles: 'host' } },
@@ -68,7 +108,7 @@ const becomeHost = asynchandler(async(req, res) => {
 
   return res.status(200).json({
     message: 'You are now a host',
-    data: updated,
+    data: withoutPrivateDetails(updated),
   });
 });
 

@@ -1,5 +1,5 @@
 import express from 'express';
-import { presignListingImages, presignAvatar } from '../controllers/upload.controller.js';
+import { presignListingImages, presignAvatar, presignPropertyProof } from '../controllers/upload.controller.js';
 import { authenticate, authenticateAdmin } from '../middlewares/authMiddleware.js';
 
 const router = express.Router();
@@ -12,5 +12,8 @@ router.post('/me/presign', authenticate, presignListingImages);
 
 // Profile photo upload for the signed-in user.
 router.post('/me/avatar', authenticate, presignAvatar);
+
+// Private document upload for a host's property proof.
+router.post('/me/property-proof', authenticate, presignPropertyProof);
 
 export default router;

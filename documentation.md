@@ -319,9 +319,24 @@ All paths under `/api/v1`. Auth column:
 ### 5.12a Subscriptions — [routes/subscription.routes.js](routes/subscription.routes.js)
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| POST | `/subscriptions/order` | user | Create Razorpay order for premium plan |
-| POST | `/subscriptions/verify` | user | Verify + activate subscription |
-| GET | `/subscriptions/me` | user | Current status (source of truth) |
+| GET | `/subscriptions/plan` | user | `plans`: the host plans on sale now, in the admin's order (price, GST, length, monthly price, recommended). `plan`: the default one, for older apps |
+| POST | `/subscriptions/order` | user | Razorpay order for the plan named by `planId` (none = the default plan; off sale or unknown = `UNKNOWN_PLAN`). Needs KYC; when the plan is required, also complete tax details (`tax_profile_required`). Reuses an open order for the same plan at the same price |
+| POST | `/subscriptions/verify` | user | Verify + activate; a renewal adds a full term after the current end |
+| GET | `/subscriptions/me` | user | Host plan status: `status`, `activeUntil`, `canRenew`, `renewFrom`, `required`, `legacyPremiumUntil` |
+
+The old guest Premium plan (`premium_monthly`) is no longer sold; existing buyers keep it until it ends.
+
+### 5.12c Host money — [routes/host.routes.js](routes/host.routes.js), [routes/invoice.routes.js](routes/invoice.routes.js)
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| GET/PUT | `/users/me/host-tax-profile` | user | PAN, GST status/GSTIN or yearly declaration, billing address, host terms, bank account. PAN and account number are stored encrypted and returned masked |
+| GET | `/listings/me/earnings-preview?pricePerNight=&listingId=` | user | What the host earns per night after commission and tax |
+| GET | `/hosts/me/bookings?scope=upcoming\|past` | host | Confirmed bookings at the host's listings with what they earn from each |
+| GET | `/hosts/me/earnings` | host | Due / upcoming / in payout / paid totals, lines, payouts |
+| POST | `/uploads/me/property-proof` | user | Private upload for a property document (key saved as `propertyProofKey` on the listing) |
+| POST | `/bookings/quote` | user | Exact price before ordering (room, GST, total) |
+| GET | `/invoices/link?kind=host_plan\|stay\|commission\|credit_note&id=&number=` | user | 15-minute link to one of the user's invoices |
+| GET | `/invoices/view?t=` | link token | The printable invoice page |
 
 ### 5.12b Webhook — [routes/webhook.routes.js](routes/webhook.routes.js)
 | Method | Path | Auth | Purpose |
@@ -329,6 +344,29 @@ All paths under `/api/v1`. Auth column:
 | POST | `/payments/razorpay/webhook` | Razorpay (HMAC) | Out-of-band payment / refund events |
 
 ### 5.13 Admin endpoints — [routes/admin.routes.js](routes/admin.routes.js)
+
+New for hosting money (see section 7b):
+| Method | Path | Role | Purpose |
+| --- | --- | --- | --- |
+| GET / PATCH | `/admin/settings` | any / super_admin | Host plan, commission, tax rates, payout timing, company details, SAC codes. Every change audited |
+| POST | `/admin/users/:id/grant-premium` | admin+ | Free host-plan days, added after any existing time |
+| POST | `/admin/users/:id/revoke-host-plan` | admin+ | End a host's plan now |
+| GET | `/admin/users/:id/host-tax-profile` | any | Masked tax and bank details |
+| POST | `/admin/users/:id/host-tax-profile/reveal` | admin+ | Full PAN and account number (reason required, audited) |
+| POST | `/admin/users/:id/payout-account/verify` | admin+ | Mark the bank account checked |
+| PATCH | `/admin/users/:id/commission`, `/admin/listings/:id/commission` | admin+ | Commission override (`null` removes it) |
+| GET | `/admin/listings/:id/commission` | any | Which rate applies and why |
+| GET | `/admin/listings/:id/property-proof` | any | 5-minute link to the uploaded document (audited) |
+| GET | `/admin/payouts/due`, `/admin/payouts`, `/admin/payouts/:id` | any | What hosts are owed; payouts. Due rows add `account` (active/suspended/deleted/missing), email, photo, bank name. The list takes `q` (host, UTR or payout id) and adds `waitingDays` and `bankChanged` (the export skips those) |
+| GET | `/admin/payouts/upcoming` | any | Per host: earnings not due yet, `nextDueOn`, `lastDueOn`, bank readiness |
+| GET | `/admin/payouts/summary` | any | Due (ready / blocked / owing back), coming up, waiting for transfer (with oldest and changed-bank count), paid (all and last 30 days), cancelled |
+| POST | `/admin/payouts`, `/:id/mark-paid`, `/:id/cancel` | admin+ | Create / settle / cancel a payout |
+| GET | `/admin/payouts/export.csv` | super_admin | Pending payouts with full bank details (audited) |
+| GET | `/admin/users/:id/earnings` | any | A host's balances |
+| GET | `/admin/reports/gst\|tcs\|tds?month=YYYY-MM` | super_admin | Monthly tax reports as CSV (audited) |
+| GET | `/admin/invoices/link` | any | Link to any invoice or credit note |
+| POST | `/admin/bookings/:id/cancel` | admin+ | Now refunds: `refundMode` `full` (default), `policy` or `none` |
+
 See [backend_data.md](backend_data.md) for full request/response detail. Summary:
 
 | Method | Path | Auth |
@@ -338,11 +376,13 @@ See [backend_data.md](backend_data.md) for full request/response detail. Summary
 | GET | `/admin/me` | admin |
 | PATCH | `/admin/me` | admin |
 | GET | `/admin/dashboard/overview` | admin |
-| GET | `/admin/admins` | super_admin |
-| POST | `/admin/admins` | super_admin |
-| PATCH | `/admin/admins/:id` | super_admin |
-| DELETE | `/admin/admins/:id` | super_admin |
-| GET | `/admin/users` | admin |
+| GET | `/admin/admins/summary` | super_admin | total, active, suspended, byRole {active, suspended}, signedInThisWeek, activeThisWeek (signed in or acted), neverSignedIn |
+| GET | `/admin/admins` | super_admin | Super admins first. Query: q (name, email, phone), role, status. Each row adds `activity` {lastActionAt, totalActions, actions7Days, privateData30Days} from the audit log |
+| POST | `/admin/admins` | super_admin | { email, password (8+), name?, phone?, role }. 409 `admin_exists` when the email is taken in any letter case |
+| PATCH | `/admin/admins/:id` | super_admin | { name?, phone?, role?, status?, password?, reason? }. 409 `self_change` for your own role or status; 409 `last_super_admin` when it would leave no active super admin. The audit entry records role/status/name/phone from → to and `passwordReset: true`, never the password |
+| DELETE | `/admin/admins/:id` | super_admin | 409 `self_change` / `last_super_admin` as above. The admin's audit history is kept |
+| GET | `/admin/users` | admin | Tabs via `view` (all, hosts, guests, kyc_in_progress, kyc_failed, suspended, deleted; "all" leaves out deleted accounts except when searching), `q` (name, phone, email, old phone/email of deleted accounts, or id), `kyc`, `plan`, `sort`. Rows carry `kyc` (judged by the aadhaar and face flags), `activity` and `hostPlan`, and no Aadhaar, PAN or selfie data |
+| GET | `/admin/users/summary` | admin | Tab counts, KYC breakdown, hosts with an active plan, new users this week, sign-ups per day for 30 days |
 | GET | `/admin/users/:id` | admin |
 | PATCH | `/admin/users/:id` | super_admin/admin |
 | POST | `/admin/users/:id/suspend` | super_admin/admin |
@@ -355,24 +395,41 @@ See [backend_data.md](backend_data.md) for full request/response detail. Summary
 | GET | `/admin/users/:id/bookings` | admin |
 | POST | `/admin/hosts` | super_admin/admin |
 | PATCH | `/admin/hosts/:id` | super_admin/admin |
-| GET | `/admin/listings` | admin |
-| GET | `/admin/listings/:id` | admin |
+| GET | `/admin/listings` | admin | Tabs via `view`: all, review (pending_review), live (guests can see it), hidden_no_plan (approved but the host has no plan while one is required), paused, rejected, draft. `q` searches title, city, state, address, pincode, host name/phone/email and listing id. `city`, `state`, `minPrice`, `maxPrice`, `hostId`, `missing=any`, `sort` (incl. `waiting`); `status` replaces the tab. Rows carry `missing` (property_proof, photos, description, location), `photoCount` (at most 4 image URLs sent), `visibleToGuests`, `hiddenByPlan` and `stats` (bookings, upcoming, rating, reviews); no property-proof key or address |
+| GET | `/admin/listings/summary` | admin | Tab counts, review queue (waiting, oldest, without proof), top 5 cities and nightly prices of live listings, new in 30 days |
+| GET | `/admin/listings/cities` | admin | City suggestions for the filter: `q` (text typed), `state`. Up to 8, grouped ignoring case and spaces, cities starting with the text first, then by number of listings. Each: `city`, `count`, `states` |
+| GET | `/admin/listings/:id` | admin | `listing` (as the edit form reads it), `stats` (paid bookings only: bookings, upcoming, cancelled, guest paid, refunded, commission, nights booked in the last 90 days, ratings by star), `review` (checks before approving, `visibleToGuests`, `hiddenByPlan`, `hostPlanMissing`), `host` (original phone/email for deleted accounts, KYC, listings by status), `recentBookings`, `recentReviews`, `history` (admin actions from the audit log) |
 | POST | `/admin/listings/:id/approve` | super_admin/admin |
 | POST | `/admin/listings/:id/reject` | super_admin/admin |
 | POST | `/admin/listings/:id/pause` | super_admin/admin |
 | POST | `/admin/listings/:id/activate` | super_admin/admin |
-| GET | `/admin/bookings` | admin |
-| GET | `/admin/bookings/:id` | admin |
+| GET | `/admin/bookings` | admin | Tabs via `view`: all (paid bookings), upcoming, staying, completed, cancelled, unpaid (payment attempts never finished). `q` searches guest, host, listing title or city, booking id and Razorpay ids. `dates=booked|stay` with `from`/`to`, `listingId`, `guestId`, `hostId`, `sort`; `status` (one exact status) replaces the tab. Rows carry `stage`, `nights`, `money`, `payout` |
+| GET | `/admin/bookings/summary` | admin | Tab counts, today's check-ins and check-outs, last 30 days (paid, refunded, commission, checkouts started), refunds failed or unprocessed after 2 days, paid per day |
+| GET | `/admin/bookings/:id` | admin | `{ booking, stage, nights, daysToCheckIn, listing, guest (with their booking counts), host, payment (with refunds), earnings (with payout), review, refundNeedsAttention, cancel: { allowed, paid, stayStarted, earningLocked, options: what full / policy / none would refund and leave the host if cancelled now }, cancelledBy, history }`. A deleted account shows its original phone and email; no signature or listing internals; history is null unless super_admin/admin |
 | POST | `/admin/bookings/:id/cancel` | super_admin/admin |
-| GET | `/admin/payments` | admin |
-| GET | `/admin/payments/:id` | admin |
+| GET | `/admin/payments` | admin | Tabs `view`: all (Razorpay payments) / bookings / plans / refunded / failed / test (old records with no Razorpay id). `q` searches payer, Razorpay ids, payment or booking id; `userId`, `bookingId`, `from`, `to`, `sort`; `status` replaces the tab. Rows are an allowlist (no signature) with `kind`, payer, booking and listing, plan label, refund state |
+| GET | `/admin/payments/summary` | admin | Tab counts; last 30 days taken (by capture date), refunded (by refund date), net, bookings vs plans; refunds stuck; taken per day |
+| GET | `/admin/payments/:id` | admin | `{ payment (no signature value), kind, signatureVerified, user, refund: { refundablePaise, blockedReason, needsBearer }, booking (listing, host, money split, host payout state), plan (window, invoice, credit notes), attempts, history }`. History is null unless super_admin/admin |
 | POST | `/admin/payments/:id/refund` | super_admin/admin |
 | GET | `/admin/feedbacks` | admin |
 | DELETE | `/admin/feedbacks/:id` | super_admin/admin |
-| GET | `/admin/kyc` | admin |
+| GET | `/admin/kyc` | admin | Tabs `view`: all / review (KYC failed) / in_progress / verified / not_started / hosts_unverified / deleted, by the same rules as the Users page. `q` (also a deleted account's old phone or email, or user id), `sort` recent / oldest / match / name / joined; `status` (provider status) replaces the tab. Rows: steps, dates, match % (null when no score), a `reason` code and `stalled` (no activity for 3 days). No Aadhaar, PAN or selfie data |
+| GET | `/admin/kyc/summary` | admin | Tab counts, waiting on Aadhaar vs selfie, stalled, oldest review, verified share, last 7 days, unverified people who saved tax details, `faceMinPercent` |
+| GET | `/admin/featured-areas` | admin | In app order: lat, lng, radius, image, active, live and hidden stays inside, the stays the app shows (nearest 10), most common city, overlaps, `inApp` and `appPosition` |
+| GET | `/admin/featured-areas/preview?lat&lng&radiusKm` | admin | What a spot and radius would show, before saving |
+| POST / PATCH / DELETE | `/admin/featured-areas`, `/:id` | super_admin/admin | { name, lat, lng, radiusKm 0.5–50, active, imageUrl (only one uploaded below, or null) }; audited |
+| PUT | `/admin/featured-areas/order` | super_admin/admin | { ids } in the new order (the full list) |
+| POST | `/admin/featured-areas/image` | super_admin/admin | { contentType } → presigned upload under listings/featured/ |
+| GET | `/admin/suggested-destinations` | admin | In app order: place, lat, lng, image, active, `appPosition`, live stays a tap finds (3 km) and within 25 km, nearby photos, `issues` (no_image, no_location, no_stays_near_point, no_stays_in_area, duplicate, odd_name) |
+| GET | `/admin/suggested-destinations/preview?lat&lng` | admin | What a tap there would find |
+| POST / PATCH / DELETE | `/admin/suggested-destinations`, `/:id` | super_admin/admin | { place 2–40, lat, lng, imageUrl (https or null), isActive }; audited |
+| POST | `/admin/suggested-destinations/bulk?dryRun=1` | super_admin/admin | A JSON list; reports each row (ok / duplicate / invalid); without dryRun adds the ok rows |
+| PUT | `/admin/suggested-destinations/order` | super_admin/admin | { ids } full list in the new order |
+| POST | `/admin/suggested-destinations/image` | super_admin/admin | Presigned photo upload |
 | GET | `/admin/kyc/:id` | admin |
 | POST | `/admin/kyc/:id/override` | super_admin/admin |
-| GET | `/admin/audit-logs` | super_admin/admin |
+| GET | `/admin/audit-logs` | super_admin/admin | Newest first. Query: page, limit, actorAdminId, action, category (people, listings, money, data, content, platform, admins, other), risk (sensitive, destructive), targetModel, targetId, q (admin name or email, action, IP, reason, or an id), from and to (India dates, both inclusive). Each row adds category, risk, targetLabel, targetNote and targetGone |
+| GET | `/admin/audit-logs/summary` | super_admin/admin | Same filters. cards (today, last7Days, sensitive7Days, destructive7Days, activeAdmins7Days for the whole log), categories (counts with every filter except category), admins (everyone with entries), actions (every recorded action with counts) |
 
 ---
 
@@ -435,9 +492,10 @@ The booking and subscription flows go through Razorpay. The mobile app **must no
 RAZORPAY_KEY_ID
 RAZORPAY_KEY_SECRET
 RAZORPAY_WEBHOOK_SECRET
-BOOKING_TAX_PERCENT=12          # optional
-SERVICE_FEE_PAISE=9900          # optional (₹99)
 BOOKING_PAYMENT_TTL_MIN=15      # optional
+FIELD_ENCRYPTION_KEY=<64 hex chars>   # required before hosts can save PAN / bank details
+                                      # node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+                                      # back it up: encrypted data can't be read without it
 EXPIRY_JOB_INTERVAL_MIN=5       # optional
 EXPIRY_JOB_DISABLED=false       # set 'true' to disable in-process cron
 ```
@@ -448,15 +506,47 @@ An in-process sweep ([services/expiryJob.service.js](services/expiryJob.service.
 If you run multiple API instances, set `EXPIRY_JOB_DISABLED=true` everywhere and call [scripts/expirePendingBookings.js](scripts/expirePendingBookings.js) from a single external scheduler (system cron, GCP Scheduler, etc.) so the sweep only runs once.
 
 ### Money & policy constants
-- Tax: 12% on subtotal (configurable).
-- Service fee: flat ₹99 / 9900 paise per booking — **non-refundable**.
+- Prices, commission and tax rates now come from platform settings (section 7b). `BOOKING_TAX_PERCENT` and `SERVICE_FEE_PAISE` are no longer read; guests pay no service fee.
 - Booking TTL: 15 min in `pending_payment` before auto-expiry.
-- Subscription plan: `premium_monthly` → ₹199 / 30 days.
 - Cancellation policies (Airbnb-style defaults, override in `constants/payment.js`):
   - **Flexible** — full refund ≥24h before; otherwise 0%.
   - **Moderate** — full ≥5d; 50% ≥1d; 0% under 1d.
   - **Strict** — 50% ≥7d; 0% under 7d.
 - Tax refunded proportional to the refunded subtotal.
+
+## 7b. Hosting money: plan, commission, tax, payouts
+
+Everything is off until an admin switches it on in **Platform settings**, so deploying changes nothing for users:
+- `hostPlan.required` off: anyone with KYC can host and list as before. On: hosts need complete tax details and an active plan; listings of hosts without one are hidden from guests and can't be booked. Can't be switched on until `FIELD_ENCRYPTION_KEY` is set.
+- `tax.enabled` off: no GST, TDS or TCS anywhere, no invoice numbers. Can't be switched on until the company GSTIN is saved.
+
+**Host plans** ([services/hostPlanOptions.js](services/hostPlanOptions.js)): the admin offers 1 to 8 plans (`hostPlan.plans`: name, optional description, price, length, on sale, at most one recommended). Plans differ only by price and length; all give the same hosting access. Every purchase is a `host_plan` subscription with the chosen plan's id (`planOptionId`), name, price and length copied onto it, so renaming, repricing or removing a plan never changes what was bought. While the plan is required, at least one plan must stay on sale. Settings saved before plans became a list have no `plans`: their single plan (`hostPlan.name/pricePaise/duration*`) is read as plan id `standard` until an admin saves the list; nothing is migrated.
+
+**Per booking** ([services/pricing.service.js](services/pricing.service.js)): guest pays room + GST on the stay (5% up to ₹7,500 a night, 18% above, editable slabs). Commission (listing override → host override → default) is taken from the host's share, plus 18% GST on it, 0.1% TDS, and 0.5% TCS for GST-registered hosts. Unregistered host: the platform owes the stay GST (s.9(5)). Registered host: the stay GST is passed to them. The breakdown is fixed on the booking at order time; a cancellation or refund recomputes the host's share on what the guest still paid (`pricing.settlement`).
+
+**Bookings**: a night can only be held by one confirmed booking (`BookingNight` unique index); a guest who pays for dates someone else confirmed first is refunded in full automatically. Confirm and cancel go through [services/bookingLifecycle.service.js](services/bookingLifecycle.service.js) from every path (app, webhook, admin), so refunds happen once.
+
+**Payouts** ([services/earnings.service.js](services/earnings.service.js)): each confirmed booking creates a `HostEarning` line, due 24h after check-in (settings). Admins pay everything due to a host as one `Payout` (verified bank account required), transfer it, and record the bank UTR. A refund after payout becomes a negative line on the next payout. For a refund on the Payments page the admin must choose who pays (`bearer: host|platform`): a platform-paid (goodwill) refund leaves the host's share unchanged. New commission default is 0% until an admin sets the launch rate. Booking dates are `YYYY-MM-DD` calendar days, stored as UTC midnight of that day.
+
+**Tax documents**: while tax is on, numbers are assigned per financial year (`SUB`, `STY`, `COM`, `CRN`) and invoices are printable pages ([services/invoiceDocument.service.js](services/invoiceDocument.service.js)). Monthly CSV reports: GST, TCS, TDS.
+
+**Before switching on, with your accountant**: confirm rates, SAC codes and invoice wording; GSTIN (and possibly registration in each state with listings); TAN; host terms; whether paying hosts from the platform account is acceptable under RBI's payment-aggregator rules.
+
+**Tests**: `npm test` (unit, no database) and `npm run test:e2e` (real server against a throwaway MongoDB; first run downloads it).
+
+## 7c. Reviews and KYC review
+
+**Posting a review** (`POST /feedbacks/:listingId`, `PUT` to change it): only a guest whose stay at the listing is over (a `completed` booking, or a confirmed one whose check-out day has passed); never the listing's own host; rating a whole number 1–5; text optional, at most 1000 characters; one review per guest per listing. Errors: 403 `review_requires_stay`, 403 `own_listing`, 422 `invalid_rating`, 422 `review_too_long`, 404 `listing_not_found`. `GET /bookings/history` marks each previous trip with `canReview` (false for cancelled ones).
+
+**Admin reviews**: `GET /admin/feedbacks` (filters `q`, `listing`, `reviewer`, `ratings`, `flag`=attention|no_stay|own_listing|low|no_text|reviewer_gone, `from`, `to`, `sort`) returns each review with its listing, reviewer, matching stay and flags; `GET /admin/feedbacks/summary`; `DELETE /admin/feedbacks/:id { reason }` keeps the review's text in the audit log.
+
+**Admin KYC**: `GET /admin/kyc/:id` returns the review page (steps, Aadhaar/PAN details from DigiLocker, face comparison, automatic checks, duplicate Aadhaar, history). `POST /admin/kyc/:id/override { step: aadhaar|face, status: verified|failed, reason }` sets the flags hosting depends on. `POST /admin/kyc/:id/documents { reason }` returns the Aadhaar PDF/XML and PAN image links (audited).
+
+**Before deploying these, check for duplicates** that would stop the new unique indexes from being created (run in the Mongo shell; each should return nothing):
+```js
+db.feedbacks.aggregate([{ $group: { _id: { u: "$user", l: "$listing" }, n: { $sum: 1 } } }, { $match: { n: { $gt: 1 } } }])
+db.payments.aggregate([{ $match: { razorpayPaymentId: { $type: "string" } } }, { $group: { _id: "$razorpayPaymentId", n: { $sum: 1 } } }, { $match: { n: { $gt: 1 } } }])
+```
 
 ### See also
 - [RAZORPAY_API_EXAMPLES.md](RAZORPAY_API_EXAMPLES.md) — full curl examples for every endpoint.

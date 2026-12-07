@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "nodemon index.js",
+    "test": "node --test --experimental-test-module-mocks \"test/*.test.js\"",
+    "test:e2e": "node --test --experimental-test-module-mocks --test-timeout=600000 \"e2e/*.e2e.js\"",
     "start": "nodemon index.js"
   },
   "description": "",
@@ -33,5 +35,8 @@
     "uuid": "^11.1.0",
     "winston": "^3.17.0",
     "winston-daily-rotate-file": "^5.0.0"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^11.4.0"
   }
 }

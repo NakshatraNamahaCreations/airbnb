@@ -4,24 +4,34 @@ import { apiLogger } from '../utils/logger.js';
 import { ValidationError, NotFoundError } from '../utils/error.js';
 
 import Subscription from '../models/subscription.model.js';
-import Payment from '../models/payment.model.js';
+import User from '../models/user.model.js';
 
 import razorpayService from '../services/razorpay.service.js';
+import settingsService from '../services/settings.service.js';
+import hostPlan from '../services/hostPlan.service.js';
+import hostPlanOptions from '../services/hostPlanOptions.js';
+import hostTaxProfile from '../services/hostTaxProfile.service.js';
 import { verifyCheckoutSignature } from '../utils/signature.js';
 import { getKeySecret } from '../config/razorpay.js';
-import { SUBSCRIPTION_PLANS, CURRENCY, BOOKING_PAYMENT_TTL_MIN } from '../constants/payment.js';
+import { BOOKING_PAYMENT_TTL_MIN } from '../constants/payment.js';
 
 /* -------------------------------------------------------------------------- */
-/* helpers                                                                    */
+/* GET /subscriptions/plan                                                    */
 /* -------------------------------------------------------------------------- */
 
-const getActiveSubscription = async (userId) => {
-  return Subscription.findOne({
-    userId,
-    status: 'active',
-    activeUntil: { $gt: new Date() },
-  }).sort({ activeUntil: -1 });
-};
+/**
+ * The host plans on sale right now (price, GST, length), in display order.
+ * `plan` is the one picked when none is named, for older app versions.
+ */
+const getPlan = asyncHandler(async (req, res) => {
+  const settings = await settingsService.get();
+  const fallback = hostPlanOptions.defaultOption(settings);
+  return res.status(200).json({
+    plans: hostPlan.quotes(settings),
+    plan: fallback ? hostPlan.quote(settings, fallback) : null,
+    required: !!settings.hostPlan.required,
+  });
+});
 
 /* -------------------------------------------------------------------------- */
 /* POST /subscriptions/order                                                  */
@@ -29,55 +39,116 @@ const getActiveSubscription = async (userId) => {
 
 const createSubscriptionOrder = asyncHandler(async (req, res) => {
   const { userId } = req;
-  const { plan: planId = 'premium_monthly' } = req.body || {};
+  const { plan: kind = hostPlan.HOST_PLAN_ID, planId } = req.body || {};
 
-  const plan = SUBSCRIPTION_PLANS[planId];
-  if (!plan) {
-    throw new ValidationError('UNKNOWN_PLAN', `Unknown plan: ${planId}`);
+  // Only host plans are sold. (The old guest Premium plan is retired.)
+  if (kind !== hostPlan.HOST_PLAN_ID) {
+    throw new ValidationError('UNKNOWN_PLAN', `Unknown plan: ${kind}`);
   }
 
-  const existing = await getActiveSubscription(userId);
-  if (existing) {
+  // Don't take money from someone who can't yet host.
+  const user = await User.findById(userId).select('aadhaar face hostProfile.tax hostProfile.payoutDetails').lean();
+  if (!user) throw new NotFoundError('User not found');
+  if (!(user.aadhaar === true && user.face === true)) {
+    throw new ValidationError('kyc_required', 'Complete Aadhaar and face verification before subscribing');
+  }
+
+  const settings = await settingsService.get();
+  // The plan is non-refundable, so take payment only from someone who can
+  // then actually host: tax and payout details (with the host terms) first.
+  if (settings.hostPlan.required) {
+    const missing = hostTaxProfile.missing(user.hostProfile);
+    if (missing.length > 0) {
+      return res.status(403).json({
+        code: 'tax_profile_required',
+        message: 'Add your tax and payout details before subscribing.',
+        missing,
+      });
+    }
+  }
+  const status = await hostPlan.statusFor(userId, settings);
+  if (status.status === 'active' && !status.canRenew) {
     return res.status(400).json({
       code: 'ALREADY_ACTIVE',
       message: 'You already have an active subscription',
-      data: { plan: existing.plan, activeUntil: existing.activeUntil },
+      data: { plan: status.plan, activeUntil: status.activeUntil, renewFrom: status.renewFrom },
     });
   }
 
-  // Create pending intent
-  const intent = await Subscription.create({
+  // The chosen plan must be on sale now. App versions that name no plan get
+  // the default one.
+  const option = planId === undefined || planId === null || planId === ''
+    ? hostPlanOptions.defaultOption(settings)
+    : hostPlanOptions.findOnSale(settings, planId);
+  if (!option) {
+    throw new ValidationError('UNKNOWN_PLAN', 'This plan is not available any more. Pick another plan.');
+  }
+  const plan = hostPlan.quote(settings, option);
+
+  // Reuse an order that is still open for the same plan at the same price and
+  // length, so tapping Pay twice can't create two payments for one purchase.
+  let intent = await Subscription.findOne({
     userId,
     plan: plan.id,
-    amountPaise: plan.amountPaise,
-    currency: plan.currency,
+    planOptionId: plan.planId,
+    durationCount: plan.durationCount,
+    durationUnit: plan.durationUnit,
     status: 'pending_payment',
-    expiresAt: new Date(Date.now() + BOOKING_PAYMENT_TTL_MIN * 60 * 1000),
-  });
+    amountPaise: plan.amountPaise,
+    expiresAt: { $gt: new Date() },
+    razorpayOrderId: { $exists: true },
+  }).sort({ createdAt: -1 });
 
-  let order;
-  try {
-    order = await razorpayService.createOrder({
+  if (!intent) {
+    intent = await Subscription.create({
+      userId,
+      plan: plan.id,
+      planOptionId: plan.planId,
+      planName: plan.name,
       amountPaise: plan.amountPaise,
-      receipt: String(intent._id),
-      notes: { intentId: String(intent._id), userId: String(userId), plan: plan.id },
+      basePaise: plan.basePaise,
+      gstPaise: plan.gstPaise,
+      gstRatePct: plan.gstRatePct,
+      durationCount: plan.durationCount,
+      durationUnit: plan.durationUnit,
+      billingStateCode: user.hostProfile?.tax?.stateCode,
       currency: plan.currency,
+      status: 'pending_payment',
+      expiresAt: new Date(Date.now() + BOOKING_PAYMENT_TTL_MIN * 60 * 1000),
     });
-  } catch (err) {
-    await Subscription.deleteOne({ _id: intent._id });
-    apiLogger.error('razorpay.createOrder (subscription) failed', { err: err.message });
-    throw new ValidationError('PAYMENT_GATEWAY', 'Could not create payment order');
-  }
 
-  intent.razorpayOrderId = order.id;
-  await intent.save();
+    let order;
+    try {
+      order = await razorpayService.createOrder({
+        amountPaise: plan.amountPaise,
+        receipt: String(intent._id),
+        notes: { intentId: String(intent._id), userId: String(userId), plan: plan.id, planId: plan.planId },
+        currency: plan.currency,
+      });
+    } catch (err) {
+      await Subscription.deleteOne({ _id: intent._id });
+      apiLogger.error('razorpay.createOrder (subscription) failed', { err: err.message });
+      throw new ValidationError('PAYMENT_GATEWAY', 'Could not create payment order');
+    }
+
+    intent.razorpayOrderId = order.id;
+    await intent.save();
+  }
 
   return res.status(201).json({
     intentId: String(intent._id),
-    orderId: order.id,
-    amount: plan.amountPaise,
-    currency: plan.currency,
-    plan: plan.id,
+    orderId: intent.razorpayOrderId,
+    amount: intent.amountPaise,
+    currency: intent.currency,
+    plan: intent.plan,
+    planId: intent.planOptionId,
+    planName: intent.planName,
+    breakdown: {
+      basePaise: intent.basePaise,
+      gstPaise: intent.gstPaise,
+      gstRatePct: intent.gstRatePct,
+      amountPaise: intent.amountPaise,
+    },
     expiresAt: intent.expiresAt,
   });
 });
@@ -111,18 +182,16 @@ const verifySubscriptionPayment = asyncHandler(async (req, res) => {
     return res.status(200).json({
       status: 'active',
       plan: sub.plan,
-      activeUntil: sub.activeUntil,
+      planName: sub.planName || null,
+      activeUntil: await hostPlan.accessUntil(userId),
       lastPaymentId: sub.razorpayPaymentId,
       idempotent: true,
     });
   }
-  if (sub.status !== 'pending_payment') {
+  // A captured payment still activates an intent whose window closed or whose
+  // first attempt failed: the host has paid.
+  if (!hostPlan.ACTIVATABLE.includes(sub.status)) {
     throw new ValidationError('INTENT_NOT_PENDING', `Intent is in state ${sub.status}`);
-  }
-  if (sub.expiresAt && new Date() > sub.expiresAt) {
-    sub.status = 'expired';
-    await sub.save();
-    throw new ValidationError('PAYMENT_EXPIRED', 'Payment window expired; create a new order');
   }
 
   // Signature
@@ -152,46 +221,23 @@ const verifySubscriptionPayment = asyncHandler(async (req, res) => {
     throw new ValidationError('AMOUNT_MISMATCH', 'Payment amount does not match plan price');
   }
 
-  // Activate. If the user has another active sub somehow, extend rather than overwrite.
-  const plan = SUBSCRIPTION_PLANS[sub.plan];
-  const now = new Date();
-  const baseStart = (await getActiveSubscription(userId))?.activeUntil || now;
-  const start = baseStart > now ? baseStart : now;
-  const activeUntil = new Date(start.getTime() + plan.durationDays * 24 * 60 * 60 * 1000);
-
-  sub.status = 'active';
-  sub.razorpayPaymentId = razorpayPaymentId;
-  sub.razorpaySignature = razorpaySignature;
-  sub.activeFrom = now;
-  sub.activeUntil = activeUntil;
-  sub.lastPaymentAt = now;
-  sub.expiresAt = undefined;
-  await sub.save();
-
-  await Payment.findOneAndUpdate(
-    { razorpayPaymentId },
-    {
-      $set: {
-        userId,
-        amount: sub.amountPaise,
-        currency: sub.currency,
-        status: 'captured',
-        provider: 'razorpay',
-        razorpayOrderId,
-        razorpayPaymentId,
-        razorpaySignature,
-        capturedAt: now,
-        meta: { kind: 'subscription', plan: sub.plan, subscriptionId: String(sub._id) },
-      },
-    },
-    { upsert: true, new: true },
-  );
+  const result = await hostPlan.activatePaid({
+    subscriptionId: sub._id,
+    razorpayOrderId,
+    razorpayPaymentId,
+    razorpaySignature,
+  });
+  if (result.outcome === 'not_activatable') {
+    throw new ValidationError('INTENT_NOT_PENDING', `Intent is in state ${result.subscription?.status}`);
+  }
 
   return res.status(200).json({
     status: 'active',
-    plan: sub.plan,
-    activeUntil: sub.activeUntil,
+    plan: result.subscription.plan,
+    planName: result.subscription.planName || null,
+    activeUntil: await hostPlan.accessUntil(userId),
     lastPaymentId: razorpayPaymentId,
+    ...(result.outcome === 'already_active' ? { idempotent: true } : {}),
   });
 });
 
@@ -201,28 +247,47 @@ const verifySubscriptionPayment = asyncHandler(async (req, res) => {
 
 const getMySubscription = asyncHandler(async (req, res) => {
   const { userId } = req;
-  const active = await getActiveSubscription(userId);
-  if (active) {
-    return res.status(200).json({
-      status: 'active',
-      plan: active.plan,
-      activeUntil: active.activeUntil,
-    });
-  }
+  const settings = await settingsService.get();
+  const status = await hostPlan.statusFor(userId, settings);
 
-  // Latest expired (or none) for UI display
-  const latest = await Subscription.findOne({ userId }).sort({ updatedAt: -1 }).lean();
-  if (!latest) {
-    return res.status(200).json({ status: 'none', plan: null, activeUntil: null });
-  }
+  // Guests who bought the retired Premium plan keep it until it runs out.
+  const legacy = await Subscription.findOne({
+    userId,
+    plan: hostPlan.LEGACY_PREMIUM_ID,
+    status: 'active',
+    activeUntil: { $gt: new Date() },
+  }).sort({ activeUntil: -1 }).lean();
+
+  // Tax invoices for the host's plan payments (only while tax is on).
+  const invoices = await Subscription.find({ userId, plan: hostPlan.HOST_PLAN_ID, invoiceNumber: { $exists: true } })
+    .select('invoiceNumber lastPaymentAt amountPaise refundedPaise creditNotes')
+    .sort({ lastPaymentAt: -1 })
+    .limit(10)
+    .lean();
+
   return res.status(200).json({
-    status: latest.activeUntil && latest.activeUntil <= new Date() ? 'expired' : latest.status,
-    plan: latest.plan,
-    activeUntil: latest.activeUntil || null,
+    status: status.status,
+    plan: status.plan,
+    planId: status.planId,
+    planName: status.planName,
+    activeUntil: status.activeUntil,
+    canRenew: status.canRenew,
+    invoices: invoices.map((s) => ({
+      id: s._id,
+      number: s.invoiceNumber,
+      paidAt: s.lastPaymentAt,
+      amountPaise: s.amountPaise,
+      refundedPaise: s.refundedPaise || 0,
+      creditNotes: (s.creditNotes || []).map((n) => ({ number: n.number, issuedAt: n.issuedAt, refundPaise: n.refundPaise })),
+    })),
+    renewFrom: status.renewFrom,
+    required: !!settings.hostPlan.required,
+    legacyPremiumUntil: legacy?.activeUntil || null,
   });
 });
 
 export {
+  getPlan,
   createSubscriptionOrder,
   verifySubscriptionPayment,
   getMySubscription,

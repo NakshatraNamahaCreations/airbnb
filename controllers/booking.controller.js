@@ -6,21 +6,22 @@ import isSameOrBefore from 'dayjs/plugin/isSameOrBefore.js';
 
 import asyncHandler from '../middlewares/asyncHandler.js';
 import { apiLogger } from '../utils/logger.js';
-import { NotFoundError, ValidationError, ConflictError } from '../utils/error.js';
+import { NotFoundError, ValidationError } from '../utils/error.js';
 
 import Booking from '../models/booking.model.js';
 import Listing from '../models/listing.model.js';
-import Payment from '../models/payment.model.js';
-
-import bookingService from '../services/booking.service.js';
 import razorpayService from '../services/razorpay.service.js';
-import refundPolicyService from '../services/refundPolicy.service.js';
+import bookingLifecycle from '../services/bookingLifecycle.service.js';
+import availability from '../services/availability.service.js';
+import listingVisibility from '../services/listingVisibility.service.js';
+import pricingService from '../services/pricing.service.js';
+import settingsService from '../services/settings.service.js';
+import User from '../models/user.model.js';
+import taxIds from '../utils/taxIds.js';
 
 import { verifyCheckoutSignature } from '../utils/signature.js';
 import { getKeySecret } from '../config/razorpay.js';
 import {
-  TAX_PERCENT,
-  SERVICE_FEE_PAISE,
   BOOKING_PAYMENT_TTL_MIN,
   CURRENCY,
   DEFAULT_CANCELLATION_POLICY,
@@ -31,8 +32,6 @@ dayjs.extend(utc);
 dayjs.extend(isSameOrAfter);
 dayjs.extend(isSameOrBefore);
 
-const ACTIVE_STATUSES = ['confirmed', 'accepted']; // statuses that block a date range
-const TERMINAL_STATUSES = ['cancelled', 'cancelled_by_admin', 'expired', 'failed', 'rejected'];
 
 /* -------------------------------------------------------------------------- */
 /* PRICING                                                                    */
@@ -45,30 +44,100 @@ const nightsBetween = (checkIn, checkOut) => {
   return n > 0 ? n : 0;
 };
 
-const computePricing = (pricePerNight, nights) => {
-  const subtotalRupees = Number(pricePerNight) * nights;
-  const subtotalPaise = Math.round(subtotalRupees * 100);
-  const taxPaise = Math.round((subtotalPaise * TAX_PERCENT) / 100);
-  const serviceFeePaise = SERVICE_FEE_PAISE;
-  const amountPaise = subtotalPaise + taxPaise + serviceFeePaise;
-  return { subtotalPaise, taxPaise, serviceFeePaise, amountPaise };
+/**
+ * Price a stay at a listing: guest total, GST, and the host's share.
+ * Rates come from platform settings and the listing's / host's commission.
+ */
+const priceStay = async (listing, nights) => {
+  const [settings, host] = await Promise.all([
+    settingsService.get(),
+    User.findById(listing.hostId).select('hostProfile.commissionPct hostProfile.tax.gstStatus hostProfile.tax.gstin hostProfile.tax.panLast4 hostProfile.tax.entityType hostProfile.tax.stateCode').lean(),
+  ]);
+  const tax = host?.hostProfile?.tax;
+  const registered = tax?.gstStatus === 'registered' && !!tax?.gstin;
+  const taxSnapshot = {
+    propertyState: listing.state,
+    propertyStateCode: taxIds.GST_STATE_CODES[listing.state],
+    hostGstin: registered ? tax.gstin : undefined,
+    hostPanLast4: tax?.panLast4,
+    hostEntityType: tax?.entityType,
+    hostStateCode: tax?.stateCode,
+  };
+  const quote = pricingService.quote({
+    nightlyPricePaise: Math.round(Number(listing.pricePerNight) * 100),
+    nights,
+    commissionPct: pricingService.resolveCommissionPct({ listing, host, settings }),
+    hostGstRegistered: registered,
+    settings,
+  });
+  return { ...quote, taxSnapshot };
 };
 
-/* -------------------------------------------------------------------------- */
-/* /bookings/order                                                            */
-/* -------------------------------------------------------------------------- */
+/** What the guest is shown (the host's share and commission are not). */
+const guestBreakdown = (p) => ({
+  nights: p.nights,
+  nightlyPricePaise: p.nightlyPricePaise,
+  subtotalPaise: p.subtotalPaise,
+  taxRatePct: p.stayGstRatePct,
+  taxPaise: p.stayGstPaise,
+  serviceFeePaise: 0,
+  amountPaise: p.guestTotalPaise,
+});
 
-const createBookingOrder = asyncHandler(async (req, res) => {
-  const { userId } = req;
-  const { listingId, checkInDate, checkOutDate, guests = {}, message } = req.body || {};
+/**
+ * A booking as its guest may see it: what they paid and any refunds, plus
+ * their invoice numbers. The host's share, commission, tax deductions and
+ * the host's tax details stay on the server.
+ */
+const forGuest = (booking) => {
+  if (!booking) return booking;
+  const b = typeof booking.toObject === 'function' ? booking.toObject() : { ...booking };
+  const p = b.pricing;
+  delete b.pricing;
+  delete b.taxSnapshot;
+  delete b.hostId;
+  if (p) {
+    b.breakdown = {
+      nights: p.nights,
+      nightlyPricePaise: p.nightlyPricePaise,
+      subtotalPaise: p.subtotalPaise,
+      taxRatePct: p.stayGstRatePct,
+      taxPaise: p.stayGstPaise,
+      amountPaise: p.guestTotalPaise,
+    };
+  }
+  if (b.invoices) {
+    b.invoices = {
+      stay: b.invoices.stay || null,
+      creditNotes: (b.invoices.creditNotes || [])
+        .filter((n) => n.for === 'stay')
+        .map((n) => ({ number: n.number, refundPaise: n.refundPaise, issuedAt: n.issuedAt })),
+    };
+  }
+  return b;
+};
 
+/**
+ * Shared checks for /quote and /order: dates, listing bookable, guest counts.
+ * Returns { ci, co, nights, listing, guests }.
+ */
+const checkStayRequest = async ({ listingId, checkInDate, checkOutDate, guests = {} }) => {
   if (!listingId || !checkInDate || !checkOutDate) {
     throw new ValidationError('VALIDATION', 'listingId, checkInDate, checkOutDate are required');
   }
+  if (!mongoose.Types.ObjectId.isValid(listingId)) {
+    throw new ValidationError('VALIDATION', 'invalid listingId');
+  }
 
-  // Date validation
-  const ci = dayjs(checkInDate, 'YYYY-MM-DD').utc().startOf('day');
-  const co = dayjs(checkOutDate, 'YYYY-MM-DD').utc().startOf('day');
+  // Dates are calendar days (YYYY-MM-DD), stored as UTC midnight of that day.
+  // Parse them as UTC: parsing in the server's own time zone would shift
+  // every date a day earlier on a server set to India time.
+  const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  if (!DATE_RE.test(String(checkInDate)) || !DATE_RE.test(String(checkOutDate))) {
+    throw new ValidationError('INVALID_DATES', 'Dates must be YYYY-MM-DD');
+  }
+  const ci = dayjs.utc(checkInDate).startOf('day');
+  const co = dayjs.utc(checkOutDate).startOf('day');
   if (!ci.isValid() || !co.isValid() || !co.isAfter(ci)) {
     throw new ValidationError('INVALID_DATES', 'Check-out must be after check-in');
   }
@@ -76,15 +145,20 @@ const createBookingOrder = asyncHandler(async (req, res) => {
   if (nights < 1) {
     throw new ValidationError('INVALID_DATES', 'Booking must be at least 1 night');
   }
+  // Check-in can't be before today (India time).
+  const todayIst = dayjs().utc().add(330, 'minute').format('YYYY-MM-DD');
+  if (String(checkInDate) < todayIst) {
+    throw new ValidationError('INVALID_DATES', 'Check-in date is in the past');
+  }
 
-  // Listing check
   const listing = await Listing.findById(listingId);
   if (!listing) throw new NotFoundError('Listing not found');
-  if (!['active', 'approved'].includes(listing.status)) {
+  // Same rule as search: live, and (when the host plan is on) the host's plan is active.
+  const visible = await listingVisibility.rules();
+  if (!visible.isPublic(listing)) {
     throw new ValidationError('LISTING_UNAVAILABLE', 'Listing is not available for booking');
   }
 
-  // Capacity check (same contract as before)
   const adults   = Number(guests.adults   || 0);
   const children = Number(guests.children || 0);
   const infants  = Number(guests.infants  || 0);
@@ -102,20 +176,51 @@ const createBookingOrder = asyncHandler(async (req, res) => {
     throw new ValidationError('PETS_EXCEEDED', `Pets (${pets}) exceed max allowed (${listing.maxPets || 0})`);
   }
 
-  // Availability check — block on confirmed/accepted overlapping
-  const overlap = await Booking.countDocuments({
+  return { ci, co, nights, listing, guests: { adults, children, infants, pets } };
+};
+
+/* -------------------------------------------------------------------------- */
+/* /bookings/quote                                                            */
+/* -------------------------------------------------------------------------- */
+
+/** POST /bookings/quote — the exact price before ordering. Changes nothing. */
+const quoteBooking = asyncHandler(async (req, res) => {
+  const { ci, co, nights, listing } = await checkStayRequest(req.body || {});
+  const available = !(await availability.hasOverlap({
+    listingId: listing._id,
+    checkInDate: ci.toDate(),
+    checkOutDate: co.toDate(),
+  }));
+  const p = await priceStay(listing, nights); // guestBreakdown shows only the guest's lines
+  return res.status(200).json({ available, currency: CURRENCY, breakdown: guestBreakdown(p) });
+});
+
+/* -------------------------------------------------------------------------- */
+/* /bookings/order                                                            */
+/* -------------------------------------------------------------------------- */
+
+const createBookingOrder = asyncHandler(async (req, res) => {
+  const { userId } = req;
+  const { message } = req.body || {};
+  const { ci, co, nights, listing, guests } = await checkStayRequest(req.body || {});
+  const listingId = listing._id;
+  const { adults, children, infants, pets } = guests;
+
+  // Availability check — block on confirmed bookings overlapping. (Confirming
+  // the payment checks again, atomically: see bookingLifecycle.confirmPaidBooking.)
+  const overlap = await availability.hasOverlap({
     listingId,
-    status: { $in: ACTIVE_STATUSES },
-    checkInDate: { $lt: co.toDate() },
-    checkOutDate: { $gt: ci.toDate() },
+    checkInDate: ci.toDate(),
+    checkOutDate: co.toDate(),
   });
-  if (overlap > 0) {
+  if (overlap) {
     throw new ValidationError('DATES_UNAVAILABLE', 'Selected dates are not available');
   }
 
-  // Pricing
-  const { subtotalPaise, taxPaise, serviceFeePaise, amountPaise } =
-    computePricing(listing.pricePerNight, nights);
+  // Pricing (fixed on the booking: later rate changes never alter it)
+  const { taxSnapshot, ...pricing } = await priceStay(listing, nights);
+  const shown = guestBreakdown(pricing);
+  const amountPaise = shown.amountPaise;
 
   // Create the pending booking first so we can use its _id as the receipt.
   const booking = await Booking.create({
@@ -126,10 +231,13 @@ const createBookingOrder = asyncHandler(async (req, res) => {
     guests: { adults, children, infants, pets },
     message,
     status: 'pending_payment',
+    hostId: listing.hostId,
     amountPaise,
-    subtotalPaise,
-    taxPaise,
-    serviceFeePaise,
+    subtotalPaise: shown.subtotalPaise,
+    taxPaise: shown.taxPaise,
+    serviceFeePaise: 0,
+    pricing,
+    taxSnapshot,
     currency: CURRENCY,
     cancellationPolicy: listing.cancellationPolicy || DEFAULT_CANCELLATION_POLICY,
     expiresAt: new Date(Date.now() + BOOKING_PAYMENT_TTL_MIN * 60 * 1000),
@@ -163,13 +271,7 @@ const createBookingOrder = asyncHandler(async (req, res) => {
     orderId: order.id,
     amount: amountPaise,
     currency: CURRENCY,
-    breakdown: {
-      nights,
-      subtotalPaise,
-      taxPaise,
-      serviceFeePaise,
-      amountPaise,
-    },
+    breakdown: shown,
     expiresAt: booking.expiresAt,
   });
 });
@@ -210,16 +312,10 @@ const verifyBookingPayment = asyncHandler(async (req, res) => {
     return res.status(409).json({ code: 'ALREADY_CONFIRMED', message: 'Booking already confirmed with a different payment' });
   }
 
-  // Must still be pending
-  if (booking.status !== 'pending_payment') {
+  // A captured payment can still confirm a booking whose payment window has
+  // closed or whose earlier attempt failed; anything else is final.
+  if (!bookingLifecycle.CONFIRMABLE.includes(booking.status)) {
     throw new ValidationError('BOOKING_NOT_PENDING', `Booking is in state ${booking.status}`);
-  }
-
-  // Expired?
-  if (booking.expiresAt && new Date() > booking.expiresAt) {
-    booking.status = 'expired';
-    await booking.save();
-    throw new ValidationError('PAYMENT_EXPIRED', 'Payment window expired; create a new order');
   }
 
   // 1. Signature verification (HMAC of "orderId|paymentId")
@@ -252,35 +348,36 @@ const verifyBookingPayment = asyncHandler(async (req, res) => {
     throw new ValidationError('AMOUNT_MISMATCH', 'Payment amount does not match booking amount');
   }
 
-  // 3. Flip to confirmed
-  booking.status = 'confirmed';
-  booking.razorpayPaymentId = razorpayPaymentId;
-  booking.razorpaySignature = razorpaySignature;
-  booking.confirmedAt = new Date();
-  booking.expiresAt = undefined;
-  await booking.save();
+  // 3. Confirm — re-checks the dates atomically, so two guests paying for the
+  //    same nights can't both be confirmed. The one who loses is refunded.
+  const result = await bookingLifecycle.confirmPaidBooking({
+    bookingId: booking._id,
+    razorpayOrderId,
+    razorpayPaymentId,
+    razorpaySignature,
+  });
 
-  // Mirror onto Payment doc for admin views
-  await Payment.findOneAndUpdate(
-    { razorpayPaymentId },
-    {
-      $set: {
-        userId,
-        bookingId: booking._id,
-        amount: booking.amountPaise,
-        currency: booking.currency,
-        status: 'captured',
-        provider: 'razorpay',
-        razorpayOrderId,
-        razorpayPaymentId,
-        razorpaySignature,
-        capturedAt: new Date(),
-      },
-    },
-    { upsert: true, new: true },
-  );
-
-  return res.status(200).json({ bookingId: String(booking._id), status: 'confirmed' });
+  switch (result.outcome) {
+    case 'confirmed':
+      return res.status(200).json({ bookingId: String(booking._id), status: 'confirmed' });
+    case 'already_confirmed':
+      return res.status(200).json({ bookingId: String(booking._id), status: 'confirmed', idempotent: true });
+    case 'dates_taken_refunded':
+      return res.status(409).json({
+        code: 'DATES_UNAVAILABLE_REFUNDED',
+        message: 'These dates were just booked by someone else. Your payment is being refunded in full.',
+        bookingId: String(booking._id),
+        refundAmount: result.booking.refundAmountPaise,
+      });
+    case 'dates_taken_refund_failed':
+      return res.status(409).json({
+        code: 'DATES_UNAVAILABLE_REFUND_PENDING',
+        message: 'These dates were just booked by someone else. Your refund needs manual processing; please contact support.',
+        bookingId: String(booking._id),
+      });
+    default:
+      throw new ValidationError('BOOKING_NOT_PENDING', `Booking is in state ${result.booking?.status}`);
+  }
 });
 
 /* -------------------------------------------------------------------------- */
@@ -296,78 +393,20 @@ const cancelBookingByGuest = asyncHandler(async (req, res) => {
     throw new ValidationError('VALIDATION', 'invalid bookingId');
   }
 
-  const booking = await Booking.findById(bookingId);
-  if (!booking) throw new NotFoundError('Booking not found');
-  if (String(booking.guestId) !== String(userId)) {
-    throw new ValidationError('FORBIDDEN', 'You cannot cancel this booking');
-  }
-  if (booking.status !== 'confirmed') {
-    throw new ValidationError('NOT_CANCELABLE', `Booking is in state ${booking.status}`);
-  }
-
-  // Compute refund per policy
-  const refund = refundPolicyService.computeRefund({
-    policy: booking.cancellationPolicy,
-    checkInDate: booking.checkInDate,
-    cancelledAt: new Date(),
-    subtotalPaise: booking.subtotalPaise || 0,
-    taxPaise: booking.taxPaise || 0,
-    serviceFeePaise: booking.serviceFeePaise || 0,
+  const { booking, refundPaise, policy } = await bookingLifecycle.cancelBooking({
+    bookingId,
+    by: 'guest',
+    guestId: userId,
+    reason,
   });
-
-  // Issue refund via Razorpay (if any)
-  let refundResponse = null;
-  if (refund.totalRefundPaise > 0 && booking.razorpayPaymentId) {
-    try {
-      refundResponse = await razorpayService.refundPayment({
-        paymentId: booking.razorpayPaymentId,
-        amountPaise: refund.totalRefundPaise,
-        notes: { bookingId: String(booking._id), reason: reason || '' },
-        speed: 'normal',
-      });
-    } catch (err) {
-      apiLogger.error('razorpay.refundPayment failed', { err: err.message });
-      throw new ValidationError('REFUND_FAILED', 'Refund could not be initiated');
-    }
-  }
-
-  booking.status = 'cancelled';
-  booking.cancelledAt = new Date();
-  booking.cancellationReason = reason || '';
-  booking.refundAmountPaise = refund.totalRefundPaise;
-  booking.refundStatus = refundResponse ? 'initiated' : 'none';
-  booking.razorpayRefundId = refundResponse?.id;
-  await booking.save();
-
-  // Mirror on Payment.refunds[]
-  if (refundResponse) {
-    await Payment.findOneAndUpdate(
-      { razorpayPaymentId: booking.razorpayPaymentId },
-      {
-        $inc: { refundedAmount: refund.totalRefundPaise },
-        $set: {
-          status:
-            refund.totalRefundPaise === booking.amountPaise ? 'refunded' : 'partially_refunded',
-        },
-        $push: {
-          refunds: {
-            refundId: refundResponse.id,
-            amount: refund.totalRefundPaise,
-            reason: reason || '',
-            status: refundResponse.status || 'initiated',
-          },
-        },
-      },
-    );
-  }
 
   return res.status(200).json({
     bookingId: String(booking._id),
     status: 'cancelled',
-    refundAmount: refund.totalRefundPaise,
+    refundAmount: refundPaise,
     refundCurrency: booking.currency,
     refundEstimatedDays: '5 to 7 business days',
-    breakdown: refund,
+    breakdown: { ...policy, totalRefundPaise: refundPaise },
   });
 });
 
@@ -391,22 +430,15 @@ const cancelPreview = asyncHandler(async (req, res) => {
     throw new ValidationError('NOT_CANCELABLE', `Booking is in state ${booking.status}`);
   }
 
-  const refund = refundPolicyService.computeRefund({
-    policy: booking.cancellationPolicy,
-    checkInDate: booking.checkInDate,
-    cancelledAt: new Date(),
-    subtotalPaise: booking.subtotalPaise || 0,
-    taxPaise: booking.taxPaise || 0,
-    serviceFeePaise: booking.serviceFeePaise || 0,
-  });
+  const { refundPaise, policy } = bookingLifecycle.previewRefund(booking);
 
   return res.status(200).json({
     bookingId: String(booking._id),
     amountPaid: booking.amountPaise || 0,
-    refundAmount: refund.totalRefundPaise,
+    refundAmount: refundPaise,
     refundCurrency: booking.currency,
     refundEstimatedDays: '5 to 7 business days',
-    breakdown: refund,
+    breakdown: { ...policy, totalRefundPaise: refundPaise },
   });
 });
 
@@ -434,7 +466,7 @@ const getAllBookings = asyncHandler(async (req, res) => {
 
   res.status(200).json({
     message: 'Bookings fetched successfully',
-    data: bookings,
+    data: bookings.map(forGuest),
     pagination: buildPaginationMeta(total, page, limit),
   });
 });
@@ -450,7 +482,7 @@ const getBookingById = asyncHandler(async (req, res) => {
   if (String(booking.guestId) !== String(userId)) {
     throw new ValidationError('FORBIDDEN', 'Not your booking');
   }
-  res.status(200).json({ message: 'Booking fetched successfully', data: booking });
+  res.status(200).json({ message: 'Booking fetched successfully', data: forGuest(booking) });
 });
 
 const bookingHistory = asyncHandler(async (req, res) => {
@@ -528,6 +560,18 @@ const bookingHistory = asyncHandler(async (req, res) => {
         _id: 1,
         checkInDate: 1,
         checkOutDate: 1,
+        status: 1,
+        amountPaise: 1,
+        refundAmountPaise: 1,
+        // Only the guest-side money and invoice numbers (forGuest trims further).
+        'pricing.nights': 1,
+        'pricing.nightlyPricePaise': 1,
+        'pricing.subtotalPaise': 1,
+        'pricing.stayGstRatePct': 1,
+        'pricing.stayGstPaise': 1,
+        'pricing.guestTotalPaise': 1,
+        'invoices.stay': 1,
+        'invoices.creditNotes': 1,
         listing: {
           _id: 1,
           title: 1,
@@ -541,35 +585,16 @@ const bookingHistory = asyncHandler(async (req, res) => {
   res.status(200).json({
     message: 'Booking history fetched successfully',
     count: { upcomingCount: upcoming.length, previousCount: previous.length },
-    data: { upcoming, previous },
+    // Only stays that happened can be reviewed (not cancelled ones).
+    data: {
+      upcoming: upcoming.map(forGuest),
+      previous: previous.map((p) => ({ ...forGuest(p), canReview: ['confirmed', 'accepted', 'completed'].includes(p.status) })),
+    },
   });
 });
 
-/* -------------------------------------------------------------------------- */
-/* legacy update / delete (kept for now; admin uses /admin/bookings)          */
-/* -------------------------------------------------------------------------- */
-
-const updateBooking = asyncHandler(async (req, res) => {
-  const { id } = req.params;
-  const { userId } = req;
-  if (!mongoose.Types.ObjectId.isValid(id)) {
-    throw new ValidationError('VALIDATION', 'invalid id');
-  }
-  const updated = await bookingService.updateBooking(id, userId, req.body);
-  res.status(200).json({ message: 'Booking updated successfully', data: updated });
-});
-
-const deleteBooking = asyncHandler(async (req, res) => {
-  const { id } = req.params;
-  if (!mongoose.Types.ObjectId.isValid(id)) {
-    throw new ValidationError('VALIDATION', 'invalid id');
-  }
-  const booking = await Booking.findByIdAndDelete(id).lean();
-  if (!booking) throw new NotFoundError('Booking not found');
-  res.status(200).json({ message: 'Booking deleted successfully', data: booking });
-});
-
 export {
+  quoteBooking,
   createBookingOrder,
   verifyBookingPayment,
   cancelBookingByGuest,
@@ -577,6 +602,4 @@ export {
   getAllBookings,
   getBookingById,
   bookingHistory,
-  updateBooking,
-  deleteBooking,
 };

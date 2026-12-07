@@ -28,6 +28,12 @@ const parsePagination = (query = {}, defaults = {}) => {
   return { page, limit, skip, sort, q };
 };
 
+/**
+ * Search text made safe for a Mongo `$regex`: characters with a regex meaning
+ * match themselves, so "(" or ".*" can't break or widen a search.
+ */
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 const buildPaginationMeta = (total, page, limit) => ({
   total,
   page,
@@ -35,4 +41,4 @@ const buildPaginationMeta = (total, page, limit) => ({
   pages: Math.max(1, Math.ceil(total / limit)),
 });
 
-export { parsePagination, buildPaginationMeta };
+export { parsePagination, buildPaginationMeta, escapeRegex };

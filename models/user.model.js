@@ -31,9 +31,11 @@ const AadhaarSchema = new mongoose.Schema({
 
 const MeonKycSchema = new mongoose.Schema(
   {
-    // clientToken: { type: String },
-    // state: { type: String },
-    // txnId: { type: String },
+    // The DigiLocker session started for this user. The callback is only
+    // accepted when it presents these exact values, which ties a KYC result to
+    // the account that asked for it. Never returned by normal queries.
+    clientToken: { type: String, select: false },
+    state: { type: String, select: false },
     redirectUrl: { type: String },
     lastInitiatedAt: { type: Date },
     status: {
@@ -112,12 +114,48 @@ const userSchema = mongoose.Schema(
 
     hostProfile: {
      
-      payoutDetails: {
-        bankName: String,
-        accountNumber: String,
-        ifsc: String,
+      // Tax details a host gives before listing (see services/hostTaxProfile.service.js).
+      // The full PAN is stored encrypted and never returned by normal queries.
+      tax: {
+        entityType: { type: String, enum: ["individual", "huf", "firm", "company", "other"] },
+        panEnc: { type: String, select: false },
+        panLast4: { type: String },
+        nameOnPan: { type: String },
+        panSource: { type: String, enum: ["digilocker", "manual"] },
+        gstStatus: { type: String, enum: ["registered", "unregistered"] },
+        gstin: { type: String },
+        // Unregistered hosts declare they are not required to register for
+        // GST, once per financial year (e.g. "2026-27").
+        gstDeclarationVersion: { type: String },
+        gstDeclarationFy: { type: String },
+        gstDeclarationAcceptedAt: { type: Date },
+        billingAddress: {
+          line1: { type: String },
+          city: { type: String },
+          state: { type: String },
+          pincode: { type: String },
+        },
+        stateCode: { type: String }, // 2-digit GST state code of the billing state
+        hostAgreementVersion: { type: String },
+        hostAgreementAcceptedAt: { type: Date },
+        updatedAt: { type: Date },
       },
+      // Where payouts go. The full account number is stored encrypted.
+      payoutDetails: {
+        holderName: { type: String },
+        accountNumberEnc: { type: String, select: false },
+        accountLast4: { type: String },
+        ifsc: { type: String },
+        bankName: { type: String },
+        verified: { type: Boolean, default: false },
+        updatedAt: { type: Date },
+      },
+      // Commission % for every listing of this host, overriding the platform
+      // default. A listing's own override wins over this.
+      commissionPct: { type: Number, min: 0, max: 100 },
       documents: [String], // e.g., ID proof, property verification
+      // When this host's plan ends (kept in step by hostPlan.service). Unset = no plan.
+      subscriptionActiveUntil: { type: Date },
       wishlistIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "Wishlist" }], // enforce max 10–20
     },
     aadhaar: { type: Boolean, default: false },
@@ -128,6 +166,12 @@ const userSchema = mongoose.Schema(
     // result is only accepted for this transaction.
     faceTxnId: { type: String },
     faceStartedAt: { type: Date },
+    // The last admin override of each KYC step. A face failed by an admin
+    // looks like "not done" in the flags alone, so this tells them apart.
+    kycOverrides: {
+      aadhaar: { status: { type: String, enum: ['verified', 'failed'] }, at: { type: Date } },
+      face: { status: { type: String, enum: ['verified', 'failed'] }, at: { type: Date } },
+    },
 
     // identity verifications
     meonKyc: { type: MeonKycSchema, default: () => ({}) },

@@ -1,0 +1,1371 @@
+/**
+ * End-to-end check of the hosting money flow against a real (throwaway)
+ * MongoDB and the real HTTP server. Only Razorpay is replaced by a stand-in.
+ *
+ * Run:  npm run test:e2e
+ * The first run downloads a MongoDB binary (cached afterwards).
+ *
+ * Safety: this sets its own database URL before the server loads .env
+ * (dotenv never overrides a variable that is already set), and stops unless
+ * the server is connected to the local test database.
+ */
+import { test, mock, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'crypto';
+import net from 'net';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+
+const url = (rel) => new URL(rel, import.meta.url).href;
+
+/* ------------------------------ environment ------------------------------- */
+
+const mongo = await MongoMemoryServer.create();
+const freePort = () => new Promise((resolve) => {
+  const srv = net.createServer();
+  srv.listen(0, () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
+});
+const PORT = await freePort();
+
+Object.assign(process.env, {
+  MONGO_URI: mongo.getUri('stayfinder_e2e'),
+  PORT: String(PORT),
+  JWT_SECRET: 'e2e-jwt-secret',
+  RAZORPAY_KEY_ID: 'rzp_test_e2e',
+  RAZORPAY_KEY_SECRET: 'e2e-key-secret',
+  RAZORPAY_WEBHOOK_SECRET: 'e2e-webhook-secret',
+  FIELD_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
+  EXPIRY_JOB_DISABLED: 'true',
+  NODE_ENV: 'test',
+});
+
+/* --------------------------- Razorpay stand-in ---------------------------- */
+
+const gateway = {
+  orders: new Map(),   // orderId -> amount
+  payments: new Map(), // paymentId -> { order_id, amount, status }
+  refunds: [],
+  seq: 0,
+  async createOrder({ amountPaise }) {
+    this.seq += 1;
+    const id = `order_e2e_${this.seq}`;
+    this.orders.set(id, amountPaise);
+    return { id, amount: amountPaise };
+  },
+  async fetchPayment(id) {
+    const p = this.payments.get(id);
+    if (!p) throw new Error('payment not found');
+    return p;
+  },
+  async refundPayment({ paymentId, amountPaise }) {
+    const r = { id: `rfnd_e2e_${this.refunds.length + 1}`, payment_id: paymentId, amount: amountPaise, status: 'processed' };
+    this.refunds.push(r);
+    return r;
+  },
+  /** The guest pays in the checkout: returns what the app would send to /verify. */
+  pay(orderId) {
+    this.seq += 1;
+    const paymentId = `pay_e2e_${this.seq}`;
+    this.payments.set(paymentId, { id: paymentId, order_id: orderId, amount: this.orders.get(orderId), status: 'captured' });
+    const signature = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET).update(`${orderId}|${paymentId}`).digest('hex');
+    return { razorpayOrderId: orderId, razorpayPaymentId: paymentId, razorpaySignature: signature };
+  },
+};
+mock.module(url('../services/razorpay.service.js'), { exports: { default: gateway } });
+
+/* --------------------------------- server --------------------------------- */
+
+const { default: mongoose } = await import('mongoose');
+await import('../index.js');
+const { default: User } = await import('../models/user.model.js');
+const { default: Admin } = await import('../models/admin.model.js');
+const { default: Booking } = await import('../models/booking.model.js');
+const { default: HostEarning } = await import('../models/hostEarning.model.js');
+const { default: Listing } = await import('../models/listing.model.js');
+const { generateToken } = await import('../utils/createToken.js');
+const jwt = (await import('jsonwebtoken')).default;
+
+const BASE = `http://127.0.0.1:${PORT}/api/v1`;
+
+const waitForServer = async () => {
+  for (let i = 0; i < 100; i += 1) {
+    try { await fetch(`${BASE}/subscriptions/plan`); return; } catch { await new Promise((r) => setTimeout(r, 100)); }
+  }
+  throw new Error('server did not start');
+};
+
+const call = async (method, path, token, body) => {
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* CSV or empty */ }
+  return { status: res.status, body: json, text, headers: res.headers };
+};
+
+const DAY = 24 * 60 * 60 * 1000;
+let adminRefundedBookingId = null; // set by the payout test: refunded from the payment page
+const ymd = (offsetDays) => new Date(Date.now() + offsetDays * DAY).toISOString().slice(0, 10);
+
+/** A GSTIN with a correct check character. */
+const gstinFor = async (stateCode, pan) => {
+  const { default: taxIds } = await import('../utils/taxIds.js');
+  const first14 = `${stateCode}${pan}1Z`;
+  return first14 + taxIds.gstinCheckChar(first14);
+};
+
+let adminToken;
+let hostToken;
+let guestToken;
+let guest2Token;
+let host;
+let guest;
+let listingId;
+
+before(async () => {
+  await waitForServer();
+  // Never run against anything but the local throwaway database.
+  assert.equal(mongoose.connection.host, '127.0.0.1', 'e2e must run against the local test database');
+  assert.equal(mongoose.connection.name, 'stayfinder_e2e');
+
+  const admin = await Admin.create({ name: 'Admin', email: 'admin@e2e.test', password: 'x'.repeat(60), role: 'super_admin', status: 'active' });
+  adminToken = jwt.sign({ userId: admin._id, userRoles: 'admin', email: admin.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
+
+  host = await User.create({ phone: '9000000001', name: 'Asha Rao', aadhaar: true, face: true, roles: ['guest'], meonKyc: { status: 'verified', pan: { panNumber: 'ABCPE1234F' }, aadhaar: { name: 'Asha Rao', maskedAadhaar: 'XXXX1111' } } });
+  guest = await User.create({ phone: '9000000002', name: 'Guest One', roles: ['guest'] });
+  const guest2 = await User.create({ phone: '9000000003', name: 'Guest Two', roles: ['guest'] });
+  hostToken = generateToken(host._id, host.roles, '');
+  guestToken = generateToken(guest._id, guest.roles, '');
+  guest2Token = generateToken(guest2._id, guest2.roles, '');
+});
+
+after(async () => {
+  await mongoose.disconnect();
+  await mongo.stop();
+  setImmediate(() => process.exit(0)); // the server keeps listening otherwise
+});
+
+/* ---------------------------------- flow ---------------------------------- */
+
+test('admin switches on tax and the host plan (GSTIN required first)', async () => {
+  let r = await call('PATCH', '/admin/settings', adminToken, { tax: { enabled: true } });
+  assert.equal(r.status, 422);
+
+  r = await call('PATCH', '/admin/settings', adminToken, {
+    business: { legalName: 'Stay Finder Pvt Ltd', gstin: await gstinFor('29', 'AAACS1234C') },
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  r = await call('GET', '/admin/settings', adminToken);
+  assert.equal(r.body.data.settings.commission.defaultPct, 0); // nothing is charged until an admin sets a rate
+
+  r = await call('PATCH', '/admin/settings', adminToken, { tax: { enabled: true }, hostPlan: { required: true }, commission: { defaultPct: 10 } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.data.hostPlanQuote.amountPaise, 11682);
+
+  r = await call('GET', '/subscriptions/plan', hostToken);
+  assert.equal(r.body.plan.amountPaise, 11682);
+  assert.equal(r.body.required, true);
+});
+
+test('host: tax details before paying, then subscribe, become host, list', async () => {
+  let r = await call('POST', '/subscriptions/order', hostToken, {});
+  assert.equal(r.status, 403);
+  assert.equal(r.body.code, 'tax_profile_required');
+
+  r = await call('GET', '/users/me/host-tax-profile', hostToken);
+  assert.equal(r.body.data.prefillPan, 'ABCPE1234F');
+  assert.equal(r.body.data.complete, false);
+
+  r = await call('PUT', '/users/me/host-tax-profile', hostToken, {
+    entityType: 'individual', pan: 'ABCPE1234F', nameOnPan: 'Asha Rao', gstStatus: 'unregistered',
+    acceptGstDeclaration: true, acceptHostAgreement: true,
+    billingAddress: { line1: '12 MG Road', city: 'Bengaluru', state: 'Karnataka', pincode: '560001' },
+    payout: { holderName: 'Asha Rao', accountNumber: '123456789012', confirmAccountNumber: '123456789012', ifsc: 'SBIN0001234' },
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.data.complete, true);
+  assert.equal(r.body.data.panMasked, 'XXXXXX234F');
+
+  // The stored values are encrypted; the app never gets them back.
+  const raw = await User.findById(host._id).select('+hostProfile.tax.panEnc +hostProfile.payoutDetails.accountNumberEnc').lean();
+  assert.match(raw.hostProfile.tax.panEnc, /^v1:/);
+  assert.ok(!JSON.stringify(raw.hostProfile).includes('123456789012'));
+  r = await call('GET', '/users/me', hostToken);
+  const me = JSON.stringify(r.body);
+  assert.ok(!me.includes('ABCPE1234F') && !me.includes('panEnc') && !me.includes('maskedAadhaar'));
+  assert.equal(r.body.data.hostProfile.taxProfileComplete, true);
+
+  r = await call('POST', '/users/me/become-host', hostToken);
+  assert.equal(r.status, 403);
+  assert.equal(r.body.code, 'subscription_required');
+
+  r = await call('POST', '/subscriptions/order', hostToken, {});
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.equal(r.body.amount, 11682);
+  const again = await call('POST', '/subscriptions/order', hostToken, {});
+  assert.equal(again.body.orderId, r.body.orderId); // tapping Pay twice reuses the open order
+  r = await call('POST', '/subscriptions/verify', hostToken, { intentId: r.body.intentId, ...gateway.pay(r.body.orderId) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.status, 'active');
+
+  r = await call('GET', '/subscriptions/me', hostToken);
+  assert.equal(r.body.status, 'active');
+  assert.equal(r.body.canRenew, false);
+
+  r = await call('POST', '/users/me/become-host', hostToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  hostToken = generateToken(host._id, ['guest', 'host'], '');
+
+  r = await call('POST', '/listings/me', hostToken, {
+    title: 'Garden room', address: '5 Lake Road', city: 'Bengaluru', state: 'Karnataka', pincode: '560002',
+    pricePerNight: 2000, bedrooms: 1, maxGuests: 2, cancellationPolicy: 'strict',
+    location: { coordinates: [77.6, 12.97] },
+    propertyProofKey: `host-docs/${host._id}/property-proof_1.pdf`,
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  listingId = r.body.listing._id;
+
+  // Someone else's document can't be attached.
+  r = await call('PATCH', `/listings/me/${listingId}`, hostToken, { propertyProofKey: 'host-docs/someoneelse/property-proof_1.pdf' });
+  assert.equal(r.status, 422);
+});
+
+test('guests see the listing only once approved', async () => {
+  let r = await call('GET', `/listings/${listingId}`, guestToken);
+  assert.equal(r.status, 404);
+  r = await call('GET', '/listings', guestToken);
+  assert.equal(r.body.data.listings.length, 0);
+
+  r = await call('POST', `/admin/listings/${listingId}/approve`, adminToken);
+  assert.equal(r.status, 200);
+
+  r = await call('GET', '/listings', guestToken);
+  assert.equal(r.body.data.listings.length, 1);
+  r = await call('GET', '/listings/me', hostToken);
+  assert.match(JSON.stringify(r.body), /"effectiveCommissionPct":10/); // hosts see their cut
+});
+
+let bookingId;
+
+test('guest books: quote matches order, payment confirms, host earning and invoices recorded', async () => {
+  const stay = { listingId, checkInDate: ymd(10), checkOutDate: ymd(12), guests: { adults: 2 } };
+  let r = await call('POST', '/bookings/quote', guestToken, stay);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(
+    { sub: r.body.breakdown.subtotalPaise, tax: r.body.breakdown.taxPaise, total: r.body.breakdown.amountPaise },
+    { sub: 400000, tax: 20000, total: 420000 },
+  );
+  assert.equal(JSON.stringify(r.body).includes('commission'), false); // guests don't see the host's cut
+
+  const order = await call('POST', '/bookings/order', guestToken, stay);
+  assert.equal(order.status, 201, JSON.stringify(order.body));
+  assert.equal(order.body.amount, 420000);
+  bookingId = order.body.bookingId;
+
+  // A second guest can order the same dates while the first hasn't paid…
+  const rival = await call('POST', '/bookings/order', guest2Token, stay);
+  assert.equal(rival.status, 201);
+
+  r = await call('POST', '/bookings/verify', guestToken, { bookingId, ...gateway.pay(order.body.orderId) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+
+  // …but when they pay after the first guest, they are refunded in full.
+  r = await call('POST', '/bookings/verify', guest2Token, { bookingId: rival.body.bookingId, ...gateway.pay(rival.body.orderId) });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.code, 'DATES_UNAVAILABLE_REFUNDED');
+  assert.equal(gateway.refunds.at(-1).amount, 420000);
+
+  // New orders for those dates are refused up front.
+  r = await call('POST', '/bookings/order', guest2Token, stay);
+  assert.equal(r.status, 422);
+  assert.equal(r.body.code, 'DATES_UNAVAILABLE');
+
+  const b = await Booking.findById(bookingId).lean();
+  assert.equal(b.status, 'confirmed');
+  assert.equal(b.pricing.hostPayoutPaise, 352400);
+  assert.equal(b.taxSnapshot.propertyStateCode, '29');
+  assert.match(b.invoices.stay, /^STY\d{4}-\d{6}$/);
+  const lines = await HostEarning.find({ bookingId }).lean();
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].amountPaise, 352400);
+
+  r = await call('GET', '/hosts/me/bookings', hostToken);
+  assert.equal(r.body.data[0].money.youEarnPaise, 352400);
+  assert.equal(r.body.data[0].money.commissionPct, 10);
+});
+
+test('dates are stored as the calendar days the guest chose, and today is bookable', async () => {
+  const today = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10); // India date
+  let r = await call('POST', '/bookings/quote', guest2Token, { listingId, checkInDate: today, checkOutDate: ymd(2), guests: { adults: 1 } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+
+  const b = await Booking.findById(bookingId).lean();
+  assert.equal(b.checkInDate.toISOString().slice(0, 10), ymd(10));
+  assert.equal(b.checkOutDate.toISOString().slice(0, 10), ymd(12));
+
+  r = await call('POST', '/bookings/quote', guest2Token, { listingId, checkInDate: '05/12/2030', checkOutDate: '06/12/2030', guests: { adults: 1 } });
+  assert.equal(r.body.code, 'INVALID_DATES');
+});
+
+test('past check-in dates are refused', async () => {
+  const r = await call('POST', '/bookings/order', guestToken, { listingId, checkInDate: ymd(-3), checkOutDate: ymd(-1), guests: { adults: 1 } });
+  assert.equal(r.status, 422);
+  assert.equal(r.body.code, 'INVALID_DATES');
+});
+
+test('cancellation under the strict policy refunds half and halves the host\'s share', async () => {
+  let r = await call('POST', `/bookings/${bookingId}/cancel`, guestToken, { reason: 'plans changed' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.refundAmount, 210000);
+
+  r = await call('POST', `/bookings/${bookingId}/cancel`, guestToken, {});
+  assert.equal(r.status, 422); // a second cancel refunds nothing
+
+  const line = await HostEarning.findOne({ bookingId, kind: 'booking' }).lean();
+  assert.equal(line.amountPaise, 200000 - 20000 - 3600 - 200);
+  const b = await Booking.findById(bookingId).lean();
+  // One credit note against the stay invoice, one against the commission invoice.
+  assert.deepEqual(b.invoices.creditNotes.map((n) => n.for).sort(), ['commission', 'stay']);
+
+  // The guest who booked can still open the listing page even if it is hidden later.
+});
+
+test('a completed stay is paid out once, and a later refund becomes a deduction', async () => {
+  const stay = { listingId, checkInDate: ymd(20), checkOutDate: ymd(21), guests: { adults: 1 } };
+  const order = await call('POST', '/bookings/order', guestToken, stay);
+  await call('POST', '/bookings/verify', guestToken, { bookingId: order.body.bookingId, ...gateway.pay(order.body.orderId) });
+  // Pretend both stays' check-in times have passed.
+  await HostEarning.updateMany({}, { $set: { payableFrom: new Date(Date.now() - DAY) } });
+
+  let r = await call('GET', '/admin/payouts/due', adminToken);
+  assert.equal(r.body.data.length, 1);
+  assert.equal(r.body.data[0].canPay, false); // bank account not verified yet
+
+  r = await call('POST', '/admin/payouts', adminToken, { hostId: String(host._id) });
+  assert.equal(r.body.code, 'BANK_NOT_VERIFIED');
+  r = await call('POST', `/admin/users/${host._id}/payout-account/verify`, adminToken, { verified: true, note: '₹1 test transfer' });
+  assert.equal(r.status, 200);
+
+  const [first, second] = await Promise.all([
+    call('POST', '/admin/payouts', adminToken, { hostId: String(host._id) }),
+    call('POST', '/admin/payouts', adminToken, { hostId: String(host._id) }),
+  ]);
+  const created = [first, second].filter((x) => x.status === 201);
+  assert.equal(created.length, 1, `payout responses: ${first.status} ${second.status}`);
+  const payout = created[0].body.data;
+  assert.equal(payout.amountPaise, 176200 + 176200); // half of the first stay + the one-night stay
+
+  r = await call('POST', `/admin/payouts/${payout._id}/mark-paid`, adminToken, { reference: 'UTR0001' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+
+  // Goodwill refund from the payment page after the payout.
+  const payments = await call('GET', `/admin/payments?bookingId=${order.body.bookingId}`, adminToken);
+  adminRefundedBookingId = order.body.bookingId;
+  r = await call('POST', `/admin/payments/${payments.body.data[0]._id}/refund`, adminToken, { amount: 105000, reason: 'noisy neighbours' });
+  assert.equal(r.status, 422); // the admin must say who pays for it
+  r = await call('POST', `/admin/payments/${payments.body.data[0]._id}/refund`, adminToken, { amount: 105000, reason: 'noisy neighbours', bearer: 'host' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const adjustment = await HostEarning.findOne({ bookingId: order.body.bookingId, kind: 'adjustment' }).lean();
+  assert.ok(adjustment && adjustment.amountPaise < 0, 'refund after payout becomes a deduction');
+
+  r = await call('GET', '/hosts/me/earnings', hostToken);
+  assert.equal(r.body.data.summary.paidPaise, 352400);
+  assert.ok(r.body.data.summary.duePaise < 0);
+});
+
+test('tax reports download as CSV with the month\'s documents', async () => {
+  const month = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 7);
+  let r = await call('GET', `/admin/reports/gst?month=${month}`, adminToken);
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-type'), /text\/csv/);
+  assert.match(r.text, /host_plan_invoice/);
+  assert.match(r.text, /stay_invoice/);
+  assert.match(r.text, /credit_note_stay/);
+
+  r = await call('GET', `/admin/reports/tds?month=${month}`, adminToken);
+  assert.match(r.text, /ABCPE1234F/);
+  r = await call('GET', '/admin/reports/gst?month=2026-13', adminToken);
+  assert.equal(r.status, 422);
+});
+
+test('ending the host plan hides the listing and stops new bookings, but booked guests keep access', async () => {
+  let r = await call('POST', `/admin/users/${host._id}/revoke-host-plan`, adminToken, { reason: 'e2e' });
+  assert.equal(r.status, 200);
+
+  r = await call('GET', '/listings', guest2Token);
+  assert.equal(r.body.data.listings.length, 0);
+  r = await call('POST', '/bookings/quote', guest2Token, { listingId, checkInDate: ymd(30), checkOutDate: ymd(31), guests: { adults: 1 } });
+  assert.equal(r.body.code, 'LISTING_UNAVAILABLE');
+  r = await call('GET', `/listings/${listingId}`, guest2Token);
+  assert.equal(r.status, 404);
+  r = await call('GET', `/listings/${listingId}`, guestToken); // has bookings there
+  assert.equal(r.status, 200);
+
+  r = await call('PATCH', `/listings/me/${listingId}`, hostToken, { title: 'New title' });
+  assert.equal(r.status, 403);
+  assert.equal(r.body.code, 'subscription_required');
+
+  const stored = await Listing.findById(listingId).lean();
+  assert.equal(stored.hostSubActiveUntil, undefined);
+});
+
+test('webhook: a duplicate captured event changes nothing', async () => {
+  const stay = { listingId, checkInDate: ymd(40), checkOutDate: ymd(41), guests: { adults: 1 } };
+  // Plan back on so the listing is bookable again.
+  await call('POST', `/admin/users/${host._id}/grant-premium`, adminToken, { durationDays: 30, reason: 'e2e' });
+  const order = await call('POST', '/bookings/order', guestToken, stay);
+  assert.equal(order.status, 201, JSON.stringify(order.body));
+  const paid = gateway.pay(order.body.orderId);
+
+  const event = JSON.stringify({
+    event: 'payment.captured',
+    created_at: 1,
+    payload: { payment: { entity: { id: paid.razorpayPaymentId, order_id: order.body.orderId, amount: order.body.amount } } },
+  });
+  const sig = crypto.createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(event).digest('hex');
+  const send = () => fetch(`${BASE}/payments/razorpay/webhook`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-razorpay-signature': sig, 'x-razorpay-event-id': 'evt_1' }, body: event,
+  });
+  assert.equal((await send()).status, 200);
+  assert.equal((await send()).status, 200);
+  await new Promise((r) => setTimeout(r, 300)); // the webhook finishes after responding
+
+  const b = await Booking.findById(order.body.bookingId).lean();
+  assert.equal(b.status, 'confirmed');
+  assert.equal(await HostEarning.countDocuments({ bookingId: b._id }), 1);
+
+  // The app's own verify afterwards is accepted as already done.
+  const r = await call('POST', '/bookings/verify', guestToken, { bookingId: order.body.bookingId, ...paid });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.idempotent, true);
+});
+
+test('invoices: owners get a short-lived link to a printable page; others get nothing', async () => {
+  const booking = await Booking.findOne({ 'invoices.stay': { $exists: true } }).lean();
+  assert.ok(booking, 'a booking with a stay invoice exists');
+
+  let r = await call('GET', `/invoices/link?kind=stay&id=${booking._id}`, guest2Token);
+  assert.equal(r.status, 404); // not their booking
+
+  r = await call('GET', `/invoices/link?kind=stay&id=${booking._id}`, guestToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const page = await fetch(r.body.data.url);
+  const html = await page.text();
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('content-type'), /text\/html/);
+  assert.ok(html.includes(booking.invoices.stay));
+  assert.ok(html.includes('Stay Finder Pvt Ltd'));
+
+  r = await call('GET', `/invoices/link?kind=commission&id=${booking._id}`, hostToken);
+  assert.equal(r.status, 200);
+
+  const note = booking.invoices.creditNotes?.find((n) => n.for === 'stay');
+  if (note) {
+    r = await call('GET', `/invoices/link?kind=credit_note&id=${booking._id}&number=${note.number}`, guestToken);
+    assert.equal(r.status, 200);
+  }
+
+  const forged = await fetch(`${BASE}/invoices/view?t=not-a-token`);
+  assert.equal(forged.status, 401);
+
+  r = await call('GET', `/admin/invoices/link?kind=stay&id=${booking._id}`, adminToken);
+  assert.equal(r.status, 200);
+  assert.match(r.body.data.url, /\/api\/v1\/invoices\/view\?t=/);
+});
+
+test('guests never see the host\'s share or tax details on their own bookings', async () => {
+  const history = await call('GET', '/bookings/history', guestToken);
+  const list = await call('GET', '/bookings', guestToken);
+  const one = await call('GET', `/bookings/${list.body.data[0]._id}`, guestToken);
+  for (const r of [history, list, one]) {
+    const text = JSON.stringify(r.body);
+    for (const secret of ['hostPayoutPaise', 'commission', 'tdsPaise', 'taxSnapshot', 'hostPanLast4']) {
+      assert.ok(!text.includes(secret), `${secret} leaked`);
+    }
+  }
+  assert.ok(one.body.data.breakdown.amountPaise > 0);
+
+  const me = await call('GET', '/subscriptions/me', hostToken);
+  assert.match(me.body.invoices[0].number, /^SUB\d{4}-\d{6}$/);
+});
+
+test('completed trips carry the amount paid and invoice numbers, still without host data', async () => {
+  // Move a stay into the past so it shows under previous trips.
+  const b = await Booking.findOne({ 'invoices.stay': { $exists: true }, guestId: guest._id });
+  await Booking.updateOne({ _id: b._id }, { $set: { checkInDate: new Date(Date.now() - 5 * DAY), checkOutDate: new Date(Date.now() - 3 * DAY) } });
+
+  const r = await call('GET', '/bookings/history', guestToken);
+  const past = r.body.data.previous.find((x) => String(x._id) === String(b._id));
+  assert.ok(past, 'the stay is listed as a previous trip');
+  assert.ok(past.breakdown.amountPaise > 0);
+  assert.equal(past.invoices.stay, b.invoices.stay);
+  const text = JSON.stringify(r.body.data.previous);
+  for (const secret of ['hostPayoutPaise', 'commission', 'tdsPaise', 'taxSnapshot']) assert.ok(!text.includes(secret), `${secret} leaked`);
+});
+
+test('refunding a host plan payment in full ends that plan and issues a viewable credit note', async () => {
+  const before = await call('GET', '/subscriptions/me', hostToken);
+  assert.equal(before.body.status, 'active'); // the admin grant from earlier is still running
+
+  const payments = await call('GET', `/admin/payments?userId=${host._id}`, adminToken);
+  const planPayment = payments.body.data.find((p) => p.meta?.kind === 'subscription');
+  let r = await call('POST', `/admin/payments/${planPayment._id}/refund`, adminToken, { amount: planPayment.amount, reason: 'host asked to leave' });
+  assert.equal(r.status, 200, JSON.stringify(r.body)); // no "who pays" needed: not a booking
+
+  const { default: Subscription } = await import('../models/subscription.model.js');
+  const sub = await Subscription.findById(planPayment.meta.subscriptionId).lean();
+  assert.equal(sub.status, 'cancelled');
+  assert.equal(sub.creditNotes.length, 1);
+
+  r = await call('GET', `/invoices/link?kind=credit_note&id=${sub._id}&number=${sub.creditNotes[0].number}`, hostToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const html = await (await fetch(r.body.data.url)).text();
+  assert.ok(html.includes('Credit Note') && html.includes(sub.invoiceNumber));
+
+  const month = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 7);
+  r = await call('GET', `/admin/reports/gst?month=${month}`, adminToken);
+  assert.match(r.text, /credit_note_host_plan/);
+});
+
+test('record real response shapes for the app (written only when E2E_SHAPES_FILE is set)', async () => {
+  const out = process.env.E2E_SHAPES_FILE;
+  if (!out) return;
+  const fs = await import('fs');
+  const shapes = {};
+  const grab = async (name, method, path, token, body) => { shapes[name] = (await call(method, path, token, body)).body; };
+  await grab('subscriptions/plan', 'GET', '/subscriptions/plan', hostToken);
+  await grab('subscriptions/me', 'GET', '/subscriptions/me', hostToken);
+  await grab('users/me/host-tax-profile', 'GET', '/users/me/host-tax-profile', hostToken);
+  await grab('bookings/quote', 'POST', '/bookings/quote', guest2Token, { listingId, checkInDate: ymd(50), checkOutDate: ymd(52), guests: { adults: 1 } });
+  await grab('bookings/history', 'GET', '/bookings/history', guestToken);
+  await grab('listings/me', 'GET', '/listings/me', hostToken);
+  await grab('listings/me/earnings-preview', 'GET', `/listings/me/earnings-preview?pricePerNight=2000&listingId=${listingId}`, hostToken);
+  await grab('hosts/me/bookings', 'GET', '/hosts/me/bookings?scope=upcoming', hostToken);
+  await grab('hosts/me/bookings?past', 'GET', '/hosts/me/bookings?scope=past', hostToken);
+  await grab('hosts/me/earnings', 'GET', '/hosts/me/earnings', hostToken);
+  await grab('users/me', 'GET', '/users/me', hostToken);
+  fs.writeFileSync(out, JSON.stringify(shapes, null, 2));
+});
+
+test('KYC review: checks are computed, and an override changes what hosting actually checks', async () => {
+  const person = await User.create({
+    phone: '9000000077', name: 'Kiran', aadhaar: false, face: false, roles: ['guest'],
+    meonKyc: { status: 'link_generated', aadhaar: { name: 'Kiran Rao', dob: '01-01-1995', maskedAadhaar: 'xxxxxxxx1234' } },
+  });
+  const personToken = generateToken(person._id, ['guest'], '');
+
+  let r = await call('GET', `/admin/kyc/${person._id}`, adminToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.data.aadhaar.name, 'Kiran Rao');
+  assert.ok(r.body.data.checks.some((c) => c.key === 'name_profile' && c.result === 'warn'));
+
+  // Face can't be approved before Aadhaar.
+  r = await call('POST', `/admin/kyc/${person._id}/override`, adminToken, { step: 'face', status: 'verified', reason: 'video call' });
+  assert.equal(r.status, 422);
+
+  r = await call('POST', `/admin/kyc/${person._id}/override`, adminToken, { step: 'aadhaar', status: 'verified', reason: 'checked original Aadhaar' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  r = await call('POST', `/admin/kyc/${person._id}/override`, adminToken, { step: 'face', status: 'verified', reason: 'video call' });
+  assert.equal(r.status, 200);
+
+  const after = await User.findById(person._id).lean();
+  assert.equal(after.aadhaar, true);
+  assert.equal(after.face, true);
+
+  // The overrides now count: KYC no longer blocks this person from subscribing.
+  r = await call('POST', '/subscriptions/order', personToken, {});
+  assert.notEqual(r.body?.code, 'kyc_required');
+
+  r = await call('GET', `/admin/kyc/${person._id}`, adminToken);
+  assert.equal(r.body.data.history.filter((h) => h.type === 'admin').length, 2);
+  assert.equal(r.body.data.steps.face.verified, true);
+
+  // Failing Aadhaar withdraws face verification too.
+  await call('POST', `/admin/kyc/${person._id}/override`, adminToken, { step: 'aadhaar', status: 'failed', reason: 'document mismatch' });
+  const failed = await User.findById(person._id).lean();
+  assert.deepEqual([failed.aadhaar, failed.face], [false, false]);
+
+  r = await call('POST', `/admin/kyc/${person._id}/documents`, adminToken, {});
+  assert.equal(r.status, 422); // a reason is required
+});
+
+test('reviews: each is checked against stays and the listing owner; filters and summary agree', async () => {
+  const { default: Feedback } = await import('../models/feedback.model.js');
+  await Feedback.deleteMany({});
+  const ghost = await User.create({ phone: '9000000099', name: 'Gone', roles: ['guest'], status: 'deleted' });
+  const guest2 = await User.findOne({ phone: '9000000003' }).lean();
+  // guest's stay at the listing is over; guest2 never stayed; host reviews own listing
+  await Booking.updateMany({ guestId: guest._id, listingId, status: { $in: ['confirmed', 'completed'] } }, { $set: { checkOutDate: new Date(Date.now() - DAY) } });
+  await Feedback.create([
+    { listing: listingId, user: guest._id, rating: 5, reviewText: 'Lovely garden room' },
+    { listing: listingId, user: guest2._id, rating: 1, reviewText: 'Terrible place' },
+    { listing: listingId, user: host._id, rating: 5, reviewText: 'Best stay ever' },
+    { listing: listingId, user: ghost._id, rating: 3, reviewText: ' ' },
+  ]);
+
+  let r = await call('GET', '/admin/feedbacks?sort=highest', adminToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.data.length, 4);
+  const list = r.body.data;
+  const by = (text) => list.find((x) => x.reviewText.trim() === text);
+  assert.equal(by('Lovely garden room').flags.verifiedStay, true);
+  assert.equal(by('Terrible place').flags.verifiedStay, false);
+  assert.equal(by('Best stay ever').flags.ownListing, true);
+  assert.equal(by('').flags.reviewerGone, true);
+  assert.equal(by('').reviewer, null);
+  assert.equal(by('Lovely garden room').listing.title, 'Garden room');
+
+  r = await call('GET', '/admin/feedbacks?flag=attention', adminToken);
+  assert.deepEqual(r.body.data.map((x) => x.reviewText.trim()).sort(), ['', 'Best stay ever', 'Terrible place']);
+  r = await call('GET', '/admin/feedbacks?flag=own_listing', adminToken);
+  assert.equal(r.body.data.length, 1);
+  r = await call('GET', '/admin/feedbacks?q=garden', adminToken);
+  assert.equal(r.body.data.length, 1);
+  r = await call('GET', '/admin/feedbacks?listing=garden&reviewer=Guest', adminToken);
+  assert.equal(r.body.data.length, 2);
+  r = await call('GET', '/admin/feedbacks?ratings=1,3', adminToken);
+  assert.equal(r.body.pagination.total ?? r.body.data.length, 2);
+
+  r = await call('GET', '/admin/feedbacks/summary', adminToken);
+  assert.equal(r.body.data.total, 4);
+  assert.equal(r.body.data.averageRating, 3.5);
+  assert.deepEqual(r.body.data.distribution.map((d) => d.count), [2, 0, 1, 0, 1]);
+  assert.equal(r.body.data.flags.attention, 3);
+
+  const target = by('Terrible place');
+  r = await call('DELETE', `/admin/feedbacks/${target._id}`, adminToken, {});
+  assert.equal(r.status, 422); // reason required
+  r = await call('DELETE', `/admin/feedbacks/${target._id}`, adminToken, { reason: 'No stay on record' });
+  assert.equal(r.status, 200);
+  const { default: AuditLog } = await import('../models/auditLog.model.js');
+  const log = await AuditLog.findOne({ action: 'feedback.delete' }).lean();
+  assert.equal(log.payload.reviewText, 'Terrible place');
+});
+
+test('posting a review: only after a stay, never on your own listing, 1–5 stars, text optional', async () => {
+  const { default: Feedback } = await import('../models/feedback.model.js');
+  await Feedback.deleteMany({});
+  const guest2 = await User.findOne({ phone: '9000000003' }).lean();
+  const guest2Fresh = generateToken(guest2._id, ['guest'], '');
+
+  // guest has a stay at this listing; make its check-out day already past.
+  await Booking.updateMany({ guestId: guest._id, listingId, status: { $in: ['confirmed', 'completed'] } },
+    { $set: { checkOutDate: new Date(Date.now() - DAY) } });
+
+  let r = await call('POST', `/feedbacks/${listingId}`, guest2Fresh, { rating: 5, reviewText: 'Great!' });
+  assert.equal(r.status, 403);
+  assert.equal(r.body.code, 'review_requires_stay');
+
+  r = await call('POST', `/feedbacks/${listingId}`, hostToken, { rating: 5, reviewText: 'Best place' });
+  assert.equal(r.status, 403);
+  assert.equal(r.body.code, 'own_listing');
+
+  for (const bad of [0, 6, 3.5, 'five', null]) {
+    r = await call('POST', `/feedbacks/${listingId}`, guestToken, { rating: bad });
+    assert.equal(r.body.code, 'invalid_rating', `rating ${bad}`);
+  }
+  r = await call('POST', `/feedbacks/${listingId}`, guestToken, { rating: 4, reviewText: 'x'.repeat(1001) });
+  assert.equal(r.body.code, 'review_too_long');
+
+  r = await call('POST', `/feedbacks/${listingId}`, guestToken, { rating: 4 }); // rating only
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  r = await call('PUT', `/feedbacks/${listingId}`, guestToken, { reviewText: 'Quiet and clean' });
+  assert.equal(r.status, 200);
+  const saved = await Feedback.find({ user: guest._id, listing: listingId }).lean();
+  assert.equal(saved.length, 1); // one review per guest per listing
+  assert.deepEqual([saved[0].rating, saved[0].reviewText], [4, 'Quiet and clean']);
+
+  r = await call('POST', '/feedbacks/not-an-id', guestToken, { rating: 4 });
+  assert.equal(r.status, 400);
+
+  // Trips say which past stays can be reviewed (cancelled ones can't).
+  r = await call('GET', '/bookings/history', guestToken);
+  for (const p of r.body.data.previous) {
+    assert.equal(p.canReview, ['confirmed', 'accepted', 'completed'].includes(p.status));
+  }
+});
+
+test('several host plans: admin defines them, hosts see only those on sale and buy the one they pick', async () => {
+  // Before any list is saved, the single plan from the old settings shows as one plan.
+  let r = await call('GET', '/admin/settings', adminToken);
+  assert.deepEqual(r.body.data.settings.hostPlan.plans.map((p) => p.id), ['standard']);
+  assert.equal(r.body.data.hostPlanQuotes.length, 1);
+
+  // Same price, different lengths: the two must never share an order.
+  r = await call('PATCH', '/admin/settings', adminToken, { hostPlan: { plans: [
+    { id: 'standard', name: 'Yearly', pricePaise: 9900, durationCount: 1, durationUnit: 'year' },
+    { name: 'Half-yearly', description: 'Try hosting for six months', pricePaise: 9900, durationCount: 6, durationUnit: 'month', recommended: true },
+    { name: 'Monthly', pricePaise: 1500, durationCount: 1, durationUnit: 'month', onSale: false },
+  ] } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const quotes = r.body.data.hostPlanQuotes;
+  assert.deepEqual(quotes.map((q) => q.name), ['Yearly', 'Half-yearly', 'Monthly']);
+  const [yearly, halfYear, monthly] = quotes;
+  assert.equal(yearly.planId, 'standard');
+  assert.equal(yearly.activeHosts, 0); // the earlier host's plan was refunded; their grant names no plan
+
+  // Every plan on sale off while the plan is required: refused.
+  r = await call('PATCH', '/admin/settings', adminToken, { hostPlan: { plans: quotes.map((q) => ({
+    id: q.planId, name: q.name, pricePaise: q.basePaise, durationCount: q.durationCount, durationUnit: q.durationUnit, onSale: false,
+  })) } });
+  assert.equal(r.status, 422);
+
+  r = await call('GET', '/subscriptions/plan', guestToken);
+  assert.deepEqual(r.body.plans.map((p) => p.name), ['Yearly', 'Half-yearly']);
+  assert.equal(r.body.plan.planId, halfYear.planId); // the default is the recommended plan
+  assert.equal(r.body.plans[1].description, 'Try hosting for six months');
+
+  // A new host, ready to pay.
+  const person = await User.create({ phone: '9000000091', name: 'Ravi Kumar', aadhaar: true, face: true, roles: ['guest'] });
+  const token = generateToken(person._id, person.roles, '');
+  r = await call('PUT', '/users/me/host-tax-profile', token, {
+    entityType: 'individual', pan: 'BCDPK5678L', nameOnPan: 'Ravi Kumar', gstStatus: 'unregistered',
+    acceptGstDeclaration: true, acceptHostAgreement: true,
+    billingAddress: { line1: '1 Hill Road', city: 'Mysuru', state: 'Karnataka', pincode: '570001' },
+    payout: { holderName: 'Ravi Kumar', accountNumber: '998877665544', confirmAccountNumber: '998877665544', ifsc: 'SBIN0001234' },
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+
+  r = await call('POST', '/subscriptions/order', token, { planId: monthly.planId });
+  assert.equal(r.status, 422);
+  assert.equal(r.body.code, 'UNKNOWN_PLAN');
+  r = await call('POST', '/subscriptions/order', token, { planId: 'nope' });
+  assert.equal(r.body.code, 'UNKNOWN_PLAN');
+
+  const yearOrder = await call('POST', '/subscriptions/order', token, { planId: yearly.planId });
+  const halfOrder = await call('POST', '/subscriptions/order', token, { planId: halfYear.planId });
+  assert.equal(yearOrder.status, 201, JSON.stringify(yearOrder.body));
+  assert.equal(halfOrder.status, 201, JSON.stringify(halfOrder.body));
+  assert.equal(yearOrder.body.amount, halfOrder.body.amount);
+  assert.notEqual(yearOrder.body.orderId, halfOrder.body.orderId);
+  assert.equal(halfOrder.body.planName, 'Half-yearly');
+  const halfAgain = await call('POST', '/subscriptions/order', token, { planId: halfYear.planId });
+  assert.equal(halfAgain.body.orderId, halfOrder.body.orderId);
+
+  r = await call('POST', '/subscriptions/verify', token, { intentId: halfOrder.body.intentId, ...gateway.pay(halfOrder.body.orderId) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.planName, 'Half-yearly');
+
+  r = await call('GET', '/subscriptions/me', token);
+  assert.equal(r.body.status, 'active');
+  assert.equal(r.body.planName, 'Half-yearly');
+  assert.equal(r.body.planId, halfYear.planId);
+  const months = (new Date(r.body.activeUntil) - Date.now()) / DAY / 30.4;
+  assert.ok(months > 5.8 && months < 6.2, `about six months, got ${months}`);
+
+  r = await call('GET', '/admin/settings', adminToken);
+  assert.equal(r.body.data.hostPlanQuotes.find((q) => q.planId === halfYear.planId).activeHosts, 1);
+
+  // Renaming a plan later never changes what was bought.
+  r = await call('PATCH', '/admin/settings', adminToken, { hostPlan: { plans: [
+    { id: yearly.planId, name: 'Yearly', pricePaise: 9900, durationCount: 1, durationUnit: 'year', recommended: true },
+    { id: halfYear.planId, name: 'Six months', pricePaise: 12900, durationCount: 6, durationUnit: 'month' },
+  ] } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  r = await call('GET', '/subscriptions/me', token);
+  assert.equal(r.body.planName, 'Half-yearly');
+});
+
+test('admin users list: tabs agree with their counts, KYC follows the hosting checks, no identity data is sent', async () => {
+  await User.create([
+    { phone: '9000000201', name: 'Meon Only', roles: ['guest'], aadhaar: false, face: false, meonKyc: { status: 'verified', aadhaar: { name: 'Meon Only', maskedAadhaar: 'XXXX2222' }, pan: { panNumber: 'ZZZPZ9999Z' } } },
+    { phone: '9000000202', name: 'Kyc Failed', roles: ['guest'], meonKyc: { status: 'failed' } },
+    { phone: '9000000203', name: 'Paused Person', roles: ['guest'], status: 'suspended', suspensionReason: 'spam' },
+    { phone: 'deleted_9000000204', deletedPhone: '9000000204', name: 'Gone Person', roles: ['guest'], status: 'deleted' },
+    { phone: '9000000205', roles: ['guest'] },
+    { phone: '9000000206', name: 'Face Mismatch', roles: ['guest'], status: 'suspended', aadhaar: true, face: false, faceMatchPercent: 6.9, faceUrl: 'https://example.invalid/selfie.jpg', meonKyc: { status: 'verified' } },
+  ]);
+
+  const summary = (await call('GET', '/admin/users/summary', adminToken)).body.data;
+  for (const [view, n] of Object.entries(summary.views)) {
+    const r = await call('GET', `/admin/users?view=${view}&limit=100`, adminToken);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.pagination.total, n, `${view} count`);
+  }
+  const totalKyc = Object.values(summary.kyc).reduce((a, b) => a + b, 0);
+  assert.equal(totalKyc, summary.views.all); // every live account has exactly one KYC state
+
+  let r = await call('GET', '/admin/users?limit=100', adminToken);
+  const text = JSON.stringify(r.body);
+  for (const secret of ['XXXX2222', 'ZZZPZ9999Z', 'maskedAadhaar', 'panNumber', 'panEnc', 'faceUrl']) assert.ok(!text.includes(secret), `${secret} leaked`);
+  const meonOnly = r.body.data.find((u) => u.phone === '9000000201');
+  assert.equal(meonOnly.kyc.state, 'in_progress'); // the provider said verified, but face isn't done
+  assert.equal(r.body.data.find((u) => u.phone === '9000000202').kyc.state, 'failed');
+  r = await call('GET', '/admin/users?view=suspended', adminToken);
+  const mismatch = r.body.data.find((u) => u.phone === '9000000206');
+  assert.deepEqual(mismatch.kyc, { state: 'failed', aadhaar: true, face: false, faceFailed: true }); // as the KYC review screen says
+  assert.ok(!JSON.stringify(r.body).includes('selfie.jpg'));
+  // Suspended with failed KYC counts once.
+  const both = (await call('GET', '/admin/users?view=kyc_failed&limit=100', adminToken)).body.data.filter((u) => u.status === 'suspended').length;
+  assert.equal(summary.attention, summary.views.kyc_failed + summary.views.suspended - both);
+  r = await call('GET', '/admin/users?status=deleted', adminToken); // older link
+  assert.ok(r.body.data.length >= 1 && r.body.data.every((u) => u.status === 'deleted'));
+  r = await call('GET', '/admin/users?limit=100', adminToken);
+  assert.ok(!r.body.data.some((u) => u.status === 'deleted'));
+  const hostRow = r.body.data.find((u) => String(u._id) === String(host._id));
+  assert.equal(hostRow.activity.listings >= 1, true);
+
+  r = await call('GET', `/admin/users/${meonOnly._id}`, adminToken);
+  assert.ok(!JSON.stringify(r.body).includes('XXXX2222'));
+  assert.equal(r.body.data.user.meonKyc.status, 'verified');
+
+  r = await call('GET', '/admin/users?q=(', adminToken);
+  assert.equal(r.status, 200);
+  r = await call('GET', '/admin/users?q=9000000204', adminToken);   // a deleted account, by its old phone
+  assert.deepEqual(r.body.data.map((u) => u.name), ['Gone Person']);
+  r = await call('GET', '/admin/users?view=guests&limit=100', adminToken);
+  assert.ok(!r.body.data.some((u) => u.roles.includes('host')));
+  r = await call('GET', '/admin/users?role=host&limit=100', adminToken); // older filter still works
+  assert.ok(r.body.data.length >= 1 && r.body.data.every((u) => u.roles.includes('host')));
+  r = await call('GET', '/listings?q=(', guestToken);
+  assert.equal(r.status, 200);
+});
+
+test('admin bookings list: tabs split paid bookings exactly, unpaid attempts kept apart, search across people and places', async () => {
+  const s = (await call('GET', '/admin/bookings/summary', adminToken)).body.data;
+  const v = s.views;
+  assert.equal(v.all, v.upcoming + v.staying + v.completed + v.cancelled);
+  const unpaid = await call('GET', '/admin/bookings?view=unpaid&limit=100', adminToken);
+  assert.ok(unpaid.body.data.every((b) => ['pending_payment', 'expired', 'failed', 'pending', 'rejected'].includes(b.status)));
+  for (const [view, n] of Object.entries(v)) {
+    const r = await call('GET', `/admin/bookings?view=${view}&limit=100`, adminToken);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.pagination.total, n, `${view} count`);
+    if (view !== 'all') for (const b of r.body.data) assert.equal(b.stage, view, `${view} row stage`);
+  }
+
+  let r = await call('GET', '/admin/bookings?limit=100', adminToken);
+  assert.ok(!r.body.data.some((b) => b.stage === 'unpaid'));
+  const text = JSON.stringify(r.body);
+  assert.ok(!text.includes('razorpaySignature') && !text.includes('hostGstin'));
+  const row = r.body.data[0];
+  assert.ok(row.listing?.title && row.guest && typeof row.money.paidPaise === 'number' && row.nights >= 1);
+
+  r = await call('GET', '/admin/bookings?q=Garden&limit=100', adminToken);           // listing title
+  assert.ok(r.body.data.length >= 1 && r.body.data.every((b) => b.listing.title === 'Garden room'));
+  r = await call('GET', '/admin/bookings?q=Asha&limit=100', adminToken);             // the host's name
+  assert.ok(r.body.data.length >= 1);
+  r = await call('GET', '/admin/bookings?q=(', adminToken);
+  assert.equal(r.status, 200);
+  r = await call('GET', '/admin/bookings?status=expired&limit=100', adminToken);    // older link
+  assert.ok(r.body.data.every((b) => b.status === 'expired'));
+  r = await call('GET', `/admin/bookings?dates=stay&from=${ymd(50)}&to=${ymd(51)}`, adminToken);
+  for (const b of r.body.data) assert.ok(b.checkOutDate.slice(0, 10) > ymd(50) && b.checkInDate.slice(0, 10) <= ymd(51));
+});
+
+test('admin listings list: tabs split all listings exactly, the review queue says what is missing, hidden-by-plan is its own tab', async () => {
+  const { default: Listing } = await import('../models/listing.model.js');
+  const base = { hostId: host._id, address: '1 Road', city: 'Hubballi', state: 'Karnataka', pincode: '580020', pricePerNight: 1500, bedrooms: 1, maxGuests: 2, location: { type: 'Point', coordinates: [75.1, 15.3] } };
+  await Listing.create([
+    { ...base, title: 'Waiting room A', status: 'pending_review', imageUrls: ['a.jpg'] },
+    { ...base, title: 'Paused room', status: 'paused' },
+    { ...base, title: 'Draft room', status: 'draft' },
+  ]);
+
+  const s = (await call('GET', '/admin/listings/summary', adminToken)).body.data;
+  const v = s.views;
+  assert.equal(v.all, v.review + v.live + v.hidden_no_plan + v.paused + v.rejected + v.draft);
+  for (const [view, n] of Object.entries(v)) {
+    const r = await call('GET', `/admin/listings?view=${view}&limit=100`, adminToken);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.pagination.total, n, `${view} count`);
+  }
+  assert.ok(s.review.waiting >= 1 && s.review.oldestWaitingSince);
+
+  let r = await call('GET', '/admin/listings?view=review&limit=100', adminToken);
+  const waiting = r.body.data.find((l) => l.title === 'Waiting room A');
+  assert.ok(waiting.missing.includes('property_proof') && waiting.missing.includes('photos') && waiting.missing.includes('description'));
+  assert.ok(!waiting.missing.includes('location'));
+  assert.equal(waiting.visibleToGuests, false);
+  assert.ok(!('propertyProofKey' in waiting) && !('location' in waiting));
+
+  r = await call('GET', '/admin/listings?view=live&limit=100', adminToken);
+  assert.ok(r.body.data.every((l) => l.visibleToGuests));
+  r = await call('GET', '/admin/listings?view=hidden_no_plan&limit=100', adminToken);
+  assert.ok(r.body.data.every((l) => !l.visibleToGuests && l.hiddenByPlan));
+
+  r = await call('GET', '/admin/listings?q=Asha&limit=100', adminToken);   // host name
+  assert.ok(r.body.data.length >= 1 && r.body.data.every((l) => String(l.hostId._id) === String(host._id)));
+  r = await call('GET', '/admin/listings?city=hubballi&limit=100', adminToken);
+  assert.equal(r.body.data.length, 3);
+  r = await call('GET', '/admin/listings?status=draft', adminToken);       // older link
+  assert.ok(r.body.data.every((l) => l.status === 'draft'));
+  r = await call('GET', '/admin/listings?q=(', adminToken);
+  assert.equal(r.status, 200);
+});
+
+test('review waiting time survives a host plan change; bookings search reaches unpaid attempts', async () => {
+  const { default: Listing } = await import('../models/listing.model.js');
+  const waiting = await Listing.findOne({ title: 'Waiting room A' }).lean();
+  const r0 = await call('POST', `/admin/users/${host._id}/grant-premium`, adminToken, { durationDays: 10, reason: 'e2e' });
+  assert.ok([200, 201].includes(r0.status), JSON.stringify(r0.body));
+  const after = await Listing.findById(waiting._id).lean();
+  assert.equal(after.updatedAt.getTime(), waiting.updatedAt.getTime());
+
+  const { default: Booking } = await import('../models/booking.model.js');
+  const attempt = await Booking.findOne({ status: { $in: ['expired', 'pending_payment', 'failed'] } }).lean()
+    || await Booking.create({ listingId, guestId: guest._id, hostId: host._id, checkInDate: new Date(ymd(70)), checkOutDate: new Date(ymd(71)), amountPaise: 1000, status: 'expired', razorpayOrderId: 'order_e2e_unpaid' });
+  const r = await call('GET', `/admin/bookings?q=${attempt._id}`, adminToken);
+  assert.deepEqual(r.body.data.map((b) => String(b._id)), [String(attempt._id)]);
+  assert.equal(r.body.data[0].stage, 'unpaid');
+});
+
+test('city suggestions: grouped ignoring case, best match first, narrowed by state', async () => {
+  const { default: Listing } = await import('../models/listing.model.js');
+  const base = { hostId: host._id, address: '1 Road', state: 'Karnataka', pincode: '570001', pricePerNight: 1500, bedrooms: 1, maxGuests: 2, status: 'draft', location: { type: 'Point', coordinates: [76.6, 12.3] } };
+  await Listing.create([{ ...base, title: 'm1', city: 'Mysuru' }, { ...base, title: 'm2', city: 'mysuru ' }, { ...base, title: 'k1', city: 'Kumysa' }, { ...base, title: 'g1', city: 'Panaji', state: 'Goa' }]);
+
+  let r = await call('GET', '/admin/listings/cities?q=mys', adminToken);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data[0].city, 'Mysuru');                       // starts with the text, so first
+  assert.ok(r.body.data[0].count >= 2);                              // "Mysuru" and "mysuru " are one city
+  assert.ok(r.body.data.some((c) => c.city === 'Kumysa'));           // contains the text, later
+  assert.ok(r.body.data.findIndex((c) => c.city === 'Kumysa') > 0);
+  r = await call('GET', '/admin/listings/cities?q=pan&state=Karnataka', adminToken);
+  assert.ok(!r.body.data.some((c) => c.city === 'Panaji'));
+  r = await call('GET', '/admin/listings/cities?q=pan', adminToken);
+  assert.deepEqual(r.body.data.find((c) => c.city === 'Panaji').states, ['Goa']);
+  r = await call('GET', '/admin/listings/cities?q=(', adminToken);
+  assert.equal(r.status, 200);
+});
+
+test('listing detail: paid bookings only, review checks, host details and the admin history', async () => {
+  const { default: Booking } = await import('../models/booking.model.js');
+  const paid = await Booking.countDocuments({ listingId, status: { $nin: ['pending_payment', 'expired', 'failed', 'pending', 'rejected'] } });
+  const all = await Booking.countDocuments({ listingId });
+
+  const r = await call('GET', `/admin/listings/${listingId}`, adminToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const d = r.body.data;
+  assert.equal(d.stats.bookings, paid);
+  assert.ok(all >= paid);
+  assert.equal(d.listing._id, String(listingId));                   // the edit form's shape is unchanged
+  assert.ok(d.stats.ratingCounts.length === 5);
+  assert.deepEqual(d.review.checks.map((c) => c.key).slice(0, 6), ['property_proof', 'photos', 'description', 'location', 'host_account', 'host_kyc']);
+  assert.equal(d.review.checks.find((c) => c.key === 'host_kyc').ok, true);
+  assert.equal(d.host.phone, '9000000001');
+  assert.ok(d.history.some((h) => h.action === 'listing.approve' && h.label === 'Approved' && h.by));
+  assert.ok(d.recentBookings.every((b) => !['expired', 'pending_payment', 'failed'].includes(b.status)));
+
+  // A deleted host shows the phone they had, not the placeholder.
+  const { default: Listing } = await import('../models/listing.model.js');
+  const gone = await User.create({ phone: 'deleted_x_9000000501', deletedPhone: '9000000501', deletedEmail: 'gone@example.com', email: 'deleted_x_gone@example.com', name: 'Gone Host', roles: ['guest', 'host'], status: 'deleted' });
+  const orphan = await Listing.create({ hostId: gone._id, title: 'Orphan', address: 'x', city: 'Mysuru', state: 'Karnataka', pincode: '570001', pricePerNight: 900, bedrooms: 1, maxGuests: 1, status: 'pending_review', location: { type: 'Point', coordinates: [0, 0] } });
+  const o = (await call('GET', `/admin/listings/${orphan._id}`, adminToken)).body.data;
+  assert.deepEqual([o.host.phone, o.host.email, o.host.deleted], ['9000000501', 'gone@example.com', true]);
+  assert.equal(o.review.checks.find((c) => c.key === 'location').ok, false);
+  assert.deepEqual(o.review.checks.find((c) => c.key === 'host_account'), { key: 'host_account', ok: false, detail: 'deleted' });
+  assert.equal(o.review.hostAccount, 'deleted');
+  assert.equal(d.review.checks.find((c) => c.key === 'host_account').ok, true);
+  assert.ok(Array.isArray(d.history));
+});
+
+test('booking detail: no signature or listing internals, the cancel preview matches the real cancel, history by role', async () => {
+  const { default: Payment } = await import('../models/payment.model.js');
+  const base = await Booking.findById(bookingId).lean(); // has a full pricing breakdown
+  const { settlement, ...pricing } = base.pricing;
+  const checkIn = new Date(`${ymd(3)}T00:00:00Z`);
+  const b = await Booking.create({
+    listingId, hostId: host._id, guestId: guest._id,
+    checkInDate: checkIn, checkOutDate: new Date(checkIn.getTime() + 2 * DAY),
+    guests: { adults: 2 }, status: 'confirmed', cancellationPolicy: 'moderate',
+    amountPaise: pricing.guestTotalPaise, subtotalPaise: pricing.subtotalPaise, taxPaise: pricing.stayGstPaise,
+    pricing, razorpayOrderId: 'order_detail_1', razorpayPaymentId: 'pay_detail_1', razorpaySignature: 'secret-signature',
+    confirmedAt: new Date(),
+  });
+  await Payment.create({ userId: guest._id, bookingId: b._id, amount: pricing.guestTotalPaise, status: 'captured', razorpayOrderId: 'order_detail_1', razorpayPaymentId: 'pay_detail_1', capturedAt: new Date() });
+  await HostEarning.create({ hostId: host._id, bookingId: b._id, listingId, kind: 'booking', amountPaise: pricing.hostPayoutPaise, payableFrom: new Date(checkIn.getTime() + DAY) });
+
+  let r = await call('GET', `/admin/bookings/${b._id}`, adminToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const d = r.body.data;
+  const raw = JSON.stringify(d);
+  assert.equal(raw.includes('secret-signature'), false);
+  assert.equal(raw.includes('propertyProof'), false);
+  assert.equal(raw.includes('"address"'), false);
+  assert.equal(d.booking._id, String(b._id));
+  assert.equal(d.stage, 'upcoming');
+  assert.equal(d.nights, 2);
+  assert.equal(d.listing._id, String(listingId));
+  assert.equal(d.guest.phone, '9000000002');
+  assert.equal(d.host.kycVerified, true);
+  assert.equal(d.payment.razorpayPaymentId, 'pay_detail_1');
+  assert.deepEqual(d.earnings.map((e) => [e.kind, e.status, e.amountPaise]), [['booking', 'open', pricing.hostPayoutPaise]]);
+  assert.equal(d.cancel.allowed, true);
+  assert.equal(d.cancel.paid, true);
+  assert.equal(d.cancel.stayStarted, false);
+  assert.equal(d.cancel.options.full.refundPaise, pricing.guestTotalPaise);
+  assert.equal(d.cancel.options.full.hostPayoutPaise, 0);
+  assert.equal(d.cancel.options.none.refundPaise, 0);
+  assert.equal(d.cancel.options.none.hostPayoutPaise, pricing.hostPayoutPaise);
+  assert.equal(d.cancel.options.policy.refundFraction, 0.5); // moderate, 1–5 days before check-in
+  assert.ok(d.cancel.options.policy.refundPaise > 0 && d.cancel.options.policy.refundPaise < pricing.guestTotalPaise);
+  assert.deepEqual(d.history, []);
+
+  // The real cancel refunds and settles exactly what the preview said.
+  const preview = d.cancel.options.policy;
+  r = await call('POST', `/admin/bookings/${b._id}/cancel`, adminToken, { reason: 'host emergency', refundMode: 'policy' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.refundAmount, preview.refundPaise);
+  const after = await Booking.findById(b._id).lean();
+  assert.equal(after.pricing.settlement.hostPayoutPaise, preview.hostPayoutPaise);
+  assert.equal((await HostEarning.findOne({ bookingId: b._id, kind: 'booking' }).lean()).amountPaise, preview.hostPayoutPaise);
+
+  const c = (await call('GET', `/admin/bookings/${b._id}`, adminToken)).body.data;
+  assert.equal(c.stage, 'cancelled');
+  assert.equal(c.cancel.allowed, false);
+  assert.equal(c.cancel.options, null);
+  assert.deepEqual(c.cancelledBy, { kind: 'admin', email: 'admin@e2e.test' });
+  assert.equal(c.payment.refundedPaise, preview.refundPaise);
+  assert.equal(c.payment.refunds.length, 1);
+  const h = c.history.find((x) => x.action === 'booking.cancel');
+  assert.ok(h && h.label === 'Cancelled the booking' && h.reason === 'host emergency' && h.by === 'admin@e2e.test');
+
+  // Other admin roles don't get the history; a rejected request can't be cancelled.
+  const support = await Admin.create({ name: 'Support', email: 'support@e2e.test', password: 'x'.repeat(60), role: 'support', status: 'active' });
+  const supportToken = jwt.sign({ userId: support._id, userRoles: 'admin', email: support.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
+  const s = (await call('GET', `/admin/bookings/${b._id}`, supportToken)).body.data;
+  assert.equal(s.history, null);
+  const rejected = await Booking.create({ listingId, hostId: host._id, guestId: guest._id, checkInDate: checkIn, checkOutDate: new Date(checkIn.getTime() + DAY), status: 'rejected', amountPaise: 1000 });
+  const rj = (await call('GET', `/admin/bookings/${rejected._id}`, adminToken)).body.data;
+  assert.equal(rj.cancel.allowed, false);
+  assert.equal(rj.stage, 'unpaid');
+
+  // A guest who paid for dates someone else had just taken was refunded automatically: not their cancellation.
+  const auto = await Booking.findOne({ cancellationReason: 'dates_unavailable' }).lean();
+  const ad = (await call('GET', `/admin/bookings/${auto._id}`, adminToken)).body.data;
+  assert.deepEqual(ad.cancelledBy, { kind: 'system', email: null });
+  assert.equal(ad.guest.history.cancelledByGuest, 0);
+  assert.equal(ad.refundNeedsAttention, false);
+  assert.equal(d.hostSource, 'booking');
+
+  // Older bookings don't record the host: the listing's owner is shown, or that the owner is gone.
+  const old = await Booking.create({ listingId, guestId: guest._id, checkInDate: checkIn, checkOutDate: new Date(checkIn.getTime() + DAY), status: 'completed', amountPaise: 100 });
+  const od = (await call('GET', `/admin/bookings/${old._id}`, adminToken)).body.data;
+  assert.equal(od.hostSource, 'listing');
+  assert.equal(od.host.phone, '9000000001');
+  const ownerless = await Listing.create({ hostId: new mongoose.Types.ObjectId(), title: 'Ownerless', address: 'x', city: 'Mysuru', state: 'Karnataka', pincode: '570001', pricePerNight: 900, bedrooms: 1, maxGuests: 1, status: 'active', location: { type: 'Point', coordinates: [0, 0] } });
+  const old2 = await Booking.create({ listingId: ownerless._id, guestId: guest._id, checkInDate: checkIn, checkOutDate: new Date(checkIn.getTime() + DAY), status: 'completed', amountPaise: 100 });
+  const od2 = (await call('GET', `/admin/bookings/${old2._id}`, adminToken)).body.data;
+  assert.equal(od2.hostSource, 'listing_owner_missing');
+  assert.equal(od2.host, null);
+});
+
+test('payments list: tabs agree with their counts, test records kept apart, no signature; summary nets refunds', async () => {
+  const { default: Payment } = await import('../models/payment.model.js');
+  // An early test record: never went through Razorpay, no status, no date.
+  await Payment.collection.insertOne({ userId: guest._id, amount: 362 });
+
+  const s = (await call('GET', '/admin/payments/summary', adminToken)).body.data;
+  for (const view of ['all', 'bookings', 'plans', 'refunded', 'failed', 'test']) {
+    const r = await call('GET', `/admin/payments?view=${view}&limit=100`, adminToken);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.pagination.total, s.views[view], `tab ${view}`);
+    if (view === 'test') assert.ok(r.body.data.every((p) => p.kind === 'test' && p.dateFromId));
+    if (view === 'all') assert.ok(r.body.data.every((p) => p.razorpayPaymentId));
+  }
+  assert.ok(s.views.test >= 1);
+  const all = (await call('GET', '/admin/payments?limit=100', adminToken)).body;
+  assert.equal(JSON.stringify(all).includes('razorpaySignature'), false);
+  const booking = all.data.find((p) => p.kind === 'booking');
+  assert.ok(booking.booking && booking.booking.listing.title && booking.user.name);
+  const plan = all.data.find((p) => p.kind === 'plan');
+  assert.equal(plan.plan.label, 'Host plan');
+  assert.equal(s.last30Days.netPaise, s.last30Days.takenPaise - s.last30Days.refundedPaise);
+  assert.ok(s.last30Days.refundedPaise > 0);
+
+  // A failed payment from the webhook has only an order id: the row still says which booking it was for.
+  const withOrder = await Booking.findOne({ razorpayOrderId: { $exists: true } }).lean();
+  await Payment.create({ userId: guest._id, amount: 5000, status: 'failed', razorpayOrderId: withOrder.razorpayOrderId, razorpayPaymentId: 'pay_failed_e2e', failureReason: 'declined' });
+  const failed = (await call('GET', '/admin/payments?view=failed', adminToken)).body.data.find((p) => p.razorpayPaymentId === 'pay_failed_e2e');
+  assert.equal(failed.kind, 'booking');
+  assert.equal(failed.bookingId, String(withOrder._id));
+
+  // Detail: what it paid for, refunds with who sent them, no signature value.
+  // One an admin refunded from the payment page (the guest's own cancellation leaves no admin history).
+  const refundedBooking = all.data.find((p) => p.kind === 'booking' && p.refundedAmount > 0 && p.refunds.count > 0 && p.bookingId === String(adminRefundedBookingId));
+  const raw = await Payment.findById(refundedBooking._id).lean();
+  const det = (await call('GET', `/admin/payments/${refundedBooking._id}`, adminToken)).body;
+  assert.equal(JSON.stringify(det).includes('razorpaySignature'), false);
+  if (raw.razorpaySignature) assert.equal(JSON.stringify(det).includes(raw.razorpaySignature), false);
+  const d = det.data;
+  assert.equal(d.kind, 'booking');
+  assert.ok(d.booking.listing.title && d.booking.host && d.booking.money);
+  assert.equal(d.refund.refundablePaise, raw.amount - raw.refundedAmount);
+  assert.ok(d.payment.refunds.some((r) => r.by.kind === 'admin' && r.by.email === 'admin@e2e.test'));
+  assert.ok(Array.isArray(d.history) && d.history.some((h) => h.action === 'payment.refund'));
+  const planDet = (await call('GET', `/admin/payments/${plan._id}`, adminToken)).body.data;
+  assert.equal(planDet.plan.label, 'Host plan');
+  assert.equal(planDet.refund.needsBearer, false);
+  const testRow = (await call('GET', '/admin/payments?view=test', adminToken)).body.data[0];
+  const testDet = (await call('GET', `/admin/payments/${testRow._id}`, adminToken)).body.data;
+  assert.equal(testDet.kind, 'test');
+  assert.equal(testDet.refund.refundablePaise, 0);
+  assert.match(testDet.refund.blockedReason, /Not a Razorpay payment/);
+
+  // A refund Razorpay failed: still counted as refunded, so the page says it can't be re-sent here.
+  const failedRefundPay = await Payment.create({ userId: guest._id, amount: 20000, status: 'refunded', refundedAmount: 20000, razorpayPaymentId: 'pay_refund_failed_e2e', refunds: [{ refundId: 'rfnd_x', amount: 20000, status: 'failed' }] });
+  const frd = (await call('GET', `/admin/payments/${failedRefundPay._id}`, adminToken)).body.data;
+  assert.equal(frd.refund.failedRefundPaise, 20000);
+  assert.match(frd.refund.blockedReason, /failed refund/);
+  // Other admin roles don't get the history.
+  const sup = await Admin.findOne({ role: 'support' });
+  const supToken = jwt.sign({ userId: sup._id, userRoles: 'admin', email: sup.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
+  assert.equal((await call('GET', `/admin/payments/${refundedBooking._id}`, supToken)).body.data.history, null);
+
+  // Search by the payer's phone.
+  const found = (await call('GET', '/admin/payments?q=9000000002', adminToken)).body.data;
+  assert.ok(found.length > 0 && found.every((p) => p.user?.phone === '9000000002'));
+});
+
+test('payouts: due equals the payout then created, a cancelled payout goes back to due, tabs agree with the summary', async () => {
+  const day = (n) => new Date(Date.now() + n * DAY);
+  const upBefore = (await call('GET', '/admin/payouts/upcoming', adminToken)).body.data.find((r) => String(r.hostId) === String(host._id))?.upcomingPaise || 0;
+  await HostEarning.create([
+    { hostId: host._id, bookingId: new mongoose.Types.ObjectId(), listingId, kind: 'booking', amountPaise: 500000, payableFrom: day(-2) },
+    { hostId: host._id, bookingId: new mongoose.Types.ObjectId(), listingId, kind: 'booking', amountPaise: 300000, payableFrom: day(5) },
+  ]);
+  // A deleted host with a verified bank is still owed: ready to pay in the list and the summary alike.
+  const goneHost = await User.create({ phone: '9000000777', name: 'Gone Host', roles: ['guest', 'host'], status: 'deleted', hostProfile: { payoutDetails: { holderName: 'GONE', accountLast4: '4321', ifsc: 'HDFC0000001', verified: true } } });
+  await HostEarning.create({ hostId: goneHost._id, bookingId: new mongoose.Types.ObjectId(), listingId, kind: 'booking', amountPaise: 100000, payableFrom: day(-1) });
+  let s = (await call('GET', '/admin/payouts/summary', adminToken)).body.data;
+  const dueAll = (await call('GET', '/admin/payouts/due', adminToken)).body.data;
+  const goneRow = dueAll.find((r) => String(r.hostId) === String(goneHost._id));
+  assert.equal(goneRow.account, 'deleted');
+  assert.equal(goneRow.canPay, true);
+  assert.equal(s.due.ready, dueAll.filter((r) => r.canPay).length);
+  assert.equal(s.due.hosts + s.due.owing, dueAll.length);
+  assert.equal(s.upcoming.hosts, (await call('GET', '/admin/payouts/upcoming', adminToken)).body.data.length);
+  const due = (await call('GET', '/admin/payouts/due', adminToken)).body.data.find((r) => String(r.hostId) === String(host._id));
+  assert.ok(due.duePaise > 0 && due.canPay && due.account === 'active');
+  assert.equal(s.due.readyPaise, dueAll.filter((r) => r.canPay).reduce((x, r) => x + r.duePaise, 0));
+  const up = (await call('GET', '/admin/payouts/upcoming', adminToken)).body.data;
+  assert.equal(up.find((r) => String(r.hostId) === String(host._id)).upcomingPaise, upBefore + 300000);
+  assert.equal(s.upcoming.totalPaise, up.reduce((t, r) => t + r.upcomingPaise, 0));
+
+  let r = await call('POST', '/admin/payouts', adminToken, { hostId: String(host._id) });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.equal(r.body.data.amountPaise, due.duePaise);
+  const pid = r.body.data._id;
+
+  s = (await call('GET', '/admin/payouts/summary', adminToken)).body.data;
+  for (const status of ['pending', 'paid', 'cancelled']) {
+    const list = (await call('GET', `/admin/payouts?status=${status}`, adminToken)).body;
+    assert.equal(list.pagination.total, s[status].count, status);
+  }
+  const pending = (await call('GET', '/admin/payouts?status=pending', adminToken)).body.data.find((p) => p._id === pid);
+  assert.equal(pending.waitingDays, 0);
+  assert.equal(pending.bankChanged, false);
+  assert.ok(pending.hostId.name && pending.createdByAdminId.email === 'admin@e2e.test');
+  assert.equal(s.due.ready, 1); // only the deleted host is left to pay
+
+  r = await call('POST', `/admin/payouts/${pid}/cancel`, adminToken, { reason: 'wrong account' });
+  assert.equal(r.status, 200);
+  const back = (await call('GET', '/admin/payouts/due', adminToken)).body.data.find((x) => String(x.hostId) === String(host._id));
+  assert.equal(back.duePaise, due.duePaise);
+
+  // Search by the bank reference of the earlier paid payout.
+  const byRef = (await call('GET', '/admin/payouts?q=UTR0001', adminToken)).body.data;
+  assert.equal(byRef.length, 1);
+  assert.equal(byRef[0].reference, 'UTR0001');
+});
+
+test('KYC queue: tabs agree with the counts, failures say why, stalled attempts flagged, no identity data sent', async () => {
+  const ago = (d) => new Date(Date.now() - d * DAY);
+  const mismatch = await User.create({ phone: '9000000801', name: 'Face Mismatch', roles: ['guest'], aadhaar: true, face: false, faceMatchPercent: 6.9, faceUrl: 'https://example.invalid/selfie.jpg', meonKyc: { status: 'verified', completedAt: ago(1), aadhaar: { name: 'Face Mismatch', maskedAadhaar: 'XXXX9999' } } });
+  const inUse = await User.create({ phone: '9000000802', name: 'In Use', roles: ['guest'], meonKyc: { status: 'failed', failureReason: 'aadhaar_in_use', lastInitiatedAt: ago(2) } });
+  const stalled = await User.create({ phone: '9000000803', name: 'Stalled Link', roles: ['guest', 'host'], meonKyc: { status: 'link_generated', lastInitiatedAt: ago(5) }, createdAt: ago(10) });
+  const waitingFace = await User.create({ phone: '9000000804', name: 'Waiting Face', roles: ['guest'], aadhaar: true, meonKyc: { status: 'verified', completedAt: ago(0.5) } });
+
+  const s = (await call('GET', '/admin/kyc/summary', adminToken)).body.data;
+  for (const view of ['all', 'review', 'in_progress', 'verified', 'not_started', 'hosts_unverified', 'deleted']) {
+    const r = await call('GET', `/admin/kyc?view=${view}&limit=100`, adminToken);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.pagination.total, s.views[view], `tab ${view}`);
+  }
+  assert.equal(s.views.all, s.views.review + s.views.in_progress + s.views.verified + s.views.not_started);
+  assert.equal(s.views.in_progress, s.inProgress.waitingAadhaar + s.inProgress.waitingFace);
+  assert.ok(s.inProgress.stalled >= 1);
+
+  const review = (await call('GET', '/admin/kyc?view=review&limit=100', adminToken)).body.data;
+  assert.equal(review.find((u) => String(u._id) === String(mismatch._id)).reason, 'face_mismatch');
+  assert.equal(review.find((u) => String(u._id) === String(inUse._id)).reason, 'aadhaar_in_use');
+  const prog = (await call('GET', '/admin/kyc?view=in_progress&limit=100', adminToken)).body.data;
+  const st = prog.find((u) => String(u._id) === String(stalled._id));
+  assert.equal(st.stalled, true);
+  assert.equal(st.reason, 'aadhaar_pending');
+  assert.equal(prog.find((u) => String(u._id) === String(waitingFace._id)).reason, 'face_pending');
+  const hostsTab = (await call('GET', '/admin/kyc?view=hosts_unverified&limit=100', adminToken)).body.data;
+  assert.ok(hostsTab.some((u) => String(u._id) === String(stalled._id)));
+
+  const raw = JSON.stringify((await call('GET', '/admin/kyc?limit=100', adminToken)).body);
+  for (const secret of ['maskedAadhaar', 'XXXX9999', 'selfie.jpg', 'faceUrl']) assert.equal(raw.includes(secret), false, secret);
+
+  // Oldest first puts the longest-waiting attempt first.
+  const oldest = (await call('GET', '/admin/kyc?view=in_progress&sort=oldest', adminToken)).body.data;
+  assert.equal(String(oldest[0]._id), String(stalled._id));
+  const found = (await call('GET', '/admin/kyc?q=9000000803', adminToken)).body.data;
+  assert.equal(found.length, 1);
+
+  // Every admin override outcome reads right in the queue and on the Users page.
+  const row = async (id) => (await call('GET', `/admin/kyc?q=${id}`, adminToken)).body.data[0];
+  const override = (id, step, status) => call('POST', `/admin/kyc/${id}/override`, adminToken, { step, status, reason: 'checked by hand' });
+  assert.equal((await override(waitingFace._id, 'face', 'failed')).status, 200);
+  let w = await row(waitingFace._id);
+  assert.deepEqual([w.state, w.reason, w.overrides.face], ['failed', 'face_failed_admin', 'failed']);
+  const usersFailed = (await call('GET', '/admin/users?view=kyc_failed&limit=100', adminToken)).body.data;
+  assert.ok(usersFailed.some((u) => String(u._id) === String(waitingFace._id)), 'the Users page agrees');
+  await override(waitingFace._id, 'face', 'verified');
+  w = await row(waitingFace._id);
+  assert.equal(w.state, 'verified');
+  await override(stalled._id, 'aadhaar', 'failed');
+  let x = await row(stalled._id);
+  assert.deepEqual([x.state, x.reason], ['failed', 'aadhaar_failed_admin']);
+  await override(stalled._id, 'aadhaar', 'verified');
+  x = await row(stalled._id);
+  assert.deepEqual([x.state, x.reason], ['in_progress', 'face_pending']);
+  // A new selfie attempt after an admin failed the face puts the person back in progress.
+  await override(waitingFace._id, 'face', 'failed');
+  await User.updateOne({ _id: waitingFace._id }, { $set: { face: false, faceStartedAt: new Date(Date.now() + 1000) } });
+  w = await row(waitingFace._id);
+  assert.deepEqual([w.state, w.reason], ['in_progress', 'face_started']);
+});
+
+test('featured areas: admin sees what the app shows, edits, reorders and switches off; the app skips empty and switched-off areas', async () => {
+  const { default: FeaturedArea } = await import('../models/featured.model.js');
+  await FeaturedArea.deleteMany({});
+  const goa = await Listing.create({ hostId: host._id, title: 'Beach hut', address: 'x', city: 'Panaji', state: 'Goa', pincode: '403001', pricePerNight: 2500, bedrooms: 1, maxGuests: 2, status: 'active', hostSubActiveUntil: new Date(Date.now() + 30 * DAY), location: { type: 'Point', coordinates: [73.83, 15.49] } });
+
+  let r = await call('POST', '/admin/featured-areas', adminToken, { name: 'Nowhere', lat: 0, lng: 0, radiusKm: 3 });
+  assert.equal(r.status, 422);
+  r = await call('POST', '/admin/featured-areas', adminToken, { name: 'Goa', lat: 15.49, lng: 73.83, radiusKm: 5, imageUrl: 'https://evil.example/x.jpg' });
+  assert.equal(r.status, 422); // only images uploaded through the console
+  const pv = (await call('GET', '/admin/featured-areas/preview?lat=15.49&lng=73.83&radiusKm=5', adminToken)).body.data;
+  assert.ok(pv.liveListings >= 1 && pv.appListings.some((l) => String(l._id) === String(goa._id)));
+  assert.equal(pv.city, 'Panaji');
+
+  const goaArea = (await call('POST', '/admin/featured-areas', adminToken, { name: 'Beaches of Goa', lat: 15.49, lng: 73.83, radiusKm: 5 })).body.data;
+  const empty = (await call('POST', '/admin/featured-areas', adminToken, { name: 'Empty desert', lat: 27.0, lng: 70.5, radiusKm: 2 })).body.data;
+  const near = (await call('POST', '/admin/featured-areas', adminToken, { name: 'North Goa', lat: 15.55, lng: 73.80, radiusKm: 10 })).body.data;
+
+  let list = (await call('GET', '/admin/featured-areas', adminToken)).body.data;
+  assert.deepEqual(list.map((a) => a.name), ['Beaches of Goa', 'Empty desert', 'North Goa']);
+  const g = list.find((a) => a.name === 'Beaches of Goa');
+  assert.deepEqual([g.lat, g.lng, g.radiusKm, g.inApp, g.appPosition], [15.49, 73.83, 5, true, 1]);
+  assert.ok(g.overlaps.some((o) => o.name === 'North Goa'));
+  assert.equal(list.find((a) => a.name === 'Empty desert').inApp, false);
+
+  // The app's feed leaves out the empty area and keeps the admin's order.
+  let feed = (await call('GET', '/featured-areas', guestToken)).body.data;
+  assert.deepEqual(feed.map((a) => a.name), ['Beaches of Goa', 'North Goa']);
+  assert.ok('imageUrl' in feed[0]);
+
+  r = await call('PUT', '/admin/featured-areas/order', adminToken, { ids: [near._id, empty._id, goaArea._id] });
+  assert.equal(r.status, 200);
+  feed = (await call('GET', '/featured-areas', guestToken)).body.data;
+  assert.deepEqual(feed.map((a) => a.name), ['North Goa', 'Beaches of Goa']);
+  r = await call('PUT', '/admin/featured-areas/order', adminToken, { ids: [near._id, goaArea._id] });
+  assert.equal(r.status, 409); // a stale list can't drop an area
+
+  r = await call('PATCH', `/admin/featured-areas/${near._id}`, adminToken, { active: false, radiusKm: 8, name: 'North Goa beaches' });
+  assert.equal(r.status, 200);
+  feed = (await call('GET', '/featured-areas', guestToken)).body.data;
+  assert.deepEqual(feed.map((a) => a.name), ['Beaches of Goa']);
+  list = (await call('GET', '/admin/featured-areas', adminToken)).body.data;
+  const n = list.find((a) => String(a._id) === String(near._id));
+  assert.deepEqual([n.name, n.radiusKm, n.active, n.inApp], ['North Goa beaches', 8, false, false]);
+
+  // Support admins can look but not change.
+  const sup = await Admin.findOne({ role: 'support' });
+  const supToken = jwt.sign({ userId: sup._id, userRoles: 'admin', email: sup.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
+  assert.equal((await call('GET', '/admin/featured-areas', supToken)).status, 200);
+  assert.equal((await call('DELETE', `/admin/featured-areas/${empty._id}`, supToken)).status, 403);
+  assert.equal((await call('DELETE', `/admin/featured-areas/${empty._id}`, adminToken)).status, 200);
+  assert.equal((await call('GET', '/admin/featured-areas', adminToken)).body.data.length, 2);
+  assert.equal((await call('POST', '/admin/featured-areas', supToken, { name: 'Support try', lat: 15.49, lng: 73.83, radiusKm: 5 })).status, 403);
+  // The old open create route is gone.
+  assert.equal((await call('POST', '/featured-areas', adminToken, { name: 'x', location: { type: 'Point', coordinates: [1, 1] } })).status, 404);
+
+  // An image uploaded through the console is accepted; null removes it.
+  const { publicUrlFor } = await import('../config/s3Client.js');
+  const img = publicUrlFor('listings/admin/abc/featured_1.png');
+  r = await call('PATCH', '/admin/featured-areas/' + goaArea._id, adminToken, { imageUrl: img });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await call('GET', '/featured-areas', guestToken)).body.data.find((a) => a.name === 'Beaches of Goa').imageUrl, img);
+  r = await call('PATCH', '/admin/featured-areas/' + goaArea._id, adminToken, { imageUrl: publicUrlFor('listings/admin/abc/photo.png') });
+  assert.equal(r.status, 422); // a listing photo, not an area image
+  r = await call('PATCH', '/admin/featured-areas/' + goaArea._id, adminToken, { imageUrl: null });
+  assert.equal(r.status, 200);
+  assert.equal((await call('GET', '/admin/featured-areas', adminToken)).body.data.find((a) => a.name === 'Beaches of Goa').imageUrl, null);
+});
+
+test('suggested destinations: what a tap finds, issues flagged, bulk import checks first, the app gets active ones in admin order', async () => {
+  const { default: Suggestion } = await import('../models/suggestion.model.js');
+  await Suggestion.deleteMany({});
+  // Older records have no order: the app keeps showing them newest first.
+  await Suggestion.create({ place: 'Old Leh', location: { type: 'Point', coordinates: [77.58, 34.15] }, isActive: true, createdAt: new Date(Date.now() - 2 * DAY) });
+  await Suggestion.create({ place: 'Bangalore**123', location: { type: 'Point', coordinates: [77.59, 12.97] }, isActive: false });
+
+  assert.equal((await call('POST', '/admin/suggested-destinations', adminToken, { place: 'X', lat: 1, lng: 1 })).status, 422);
+  assert.equal((await call('POST', '/admin/suggested-destinations', adminToken, { place: 'Goa', lat: 15.49, lng: 73.83, imageUrl: 'http://not-https.example/x.jpg' })).status, 422);
+  const goa = (await call('POST', '/admin/suggested-destinations', adminToken, { place: 'Goa', lat: 15.49, lng: 73.83 })).body.data;
+
+  const pv = (await call('GET', '/admin/suggested-destinations/preview?lat=15.49&lng=73.83', adminToken)).body.data;
+  assert.ok(pv.staysOnTap >= 1 && pv.tapRadiusKm === 3);
+  // The number equals what the app's search returns for a tap (no dates or guests yet).
+  const search = await call('POST', '/listings/search', guestToken, { location: { latitude: 15.49, longitude: 73.83 }, guests: {} });
+  assert.equal(search.status, 200, JSON.stringify(search.body));
+  assert.equal(search.body.count, pv.staysOnTap);
+
+  let list = (await call('GET', '/admin/suggested-destinations', adminToken)).body;
+  assert.equal(list.tapRadiusKm, 3);
+  const byName = (n) => list.data.find((d) => d.place === n);
+  assert.ok(byName('Goa').staysOnTap >= 1);
+  assert.ok(byName('Goa').issues.includes('no_image'));
+  assert.ok(byName('Old Leh').issues.includes('no_stays_in_area'));
+  assert.ok(byName('Bangalore**123').issues.includes('odd_name'));
+  assert.equal(byName('Bangalore**123').appPosition, null);
+
+  // The app (no isActive param) gets active ones only, older un-numbered first, then the new one.
+  let app = (await call('GET', '/suggested-destinations?limit=100', guestToken)).body.data.map((d) => d.place);
+  assert.deepEqual(app, ['Old Leh', 'Goa']);
+
+  // Bulk: a dry run reports, nothing is added; then the real run adds only the good rows.
+  const file = [
+    { place: 'Manali', location: { type: 'Point', coordinates: [77.1892, 32.2396] }, imageUrl: 'https://example.com/manali.jpg' },
+    { place: 'goa', lat: 15.5, lng: 73.8 },
+    { place: 'Ooty', lat: 11.41, lng: 76.69 },
+    { place: 'Ooty', lat: 11.41, lng: 76.69 },
+    { place: 'Nowhere', lat: 0, lng: 0 },
+    null,
+  ];
+  let r = await call('POST', '/admin/suggested-destinations/bulk?dryRun=1', adminToken, file);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body.data.rows.map((x) => x.status), ['ok', 'duplicate', 'ok', 'duplicate', 'invalid', 'invalid']);
+  assert.equal(await Suggestion.countDocuments({ place: 'Manali' }), 0);
+  r = await call('POST', '/admin/suggested-destinations/bulk', adminToken, file);
+  assert.equal(r.body.data.added, 2);
+
+  list = (await call('GET', '/admin/suggested-destinations', adminToken)).body;
+  const ids = list.data.map((d) => d._id);
+  const manali = list.data.find((d) => d.place === 'Manali')._id;
+  r = await call('PUT', '/admin/suggested-destinations/order', adminToken, { ids: [manali, ...ids.filter((id) => id !== manali)] });
+  assert.equal(r.status, 200);
+  app = (await call('GET', '/suggested-destinations?limit=100', guestToken)).body.data.map((d) => d.place);
+  assert.equal(app[0], 'Manali');
+
+  r = await call('PATCH', `/admin/suggested-destinations/${goa._id}`, adminToken, { isActive: false });
+  assert.equal(r.status, 200);
+  app = (await call('GET', '/suggested-destinations?limit=100', guestToken)).body.data.map((d) => d.place);
+  assert.equal(app.includes('Goa'), false);
+
+  const sup = await Admin.findOne({ role: 'support' });
+  const supToken = jwt.sign({ userId: sup._id, userRoles: 'admin', email: sup.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
+  assert.equal((await call('GET', '/admin/suggested-destinations', supToken)).status, 200);
+  assert.equal((await call('POST', '/admin/suggested-destinations', supToken, { place: 'Try', lat: 10, lng: 76 })).status, 403);
+  // The old open write routes are gone.
+  assert.equal((await call('POST', '/suggested-destinations', adminToken, { place: 'Old way', location: { type: 'Point', coordinates: [1, 1] } })).status, 404);
+  assert.equal((await call('DELETE', `/admin/suggested-destinations/${goa._id}`, adminToken)).status, 200);
+});

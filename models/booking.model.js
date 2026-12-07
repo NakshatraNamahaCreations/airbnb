@@ -3,6 +3,8 @@ import { BOOKING_STATUS_ALL, BOOKING_PAYMENT_TTL_MIN } from '../constants/paymen
 
 const bookingSchema = new mongoose.Schema({
   listingId: { type: mongoose.Schema.Types.ObjectId, ref: 'Listing', required: true },
+  // The listing's host when booked (for host earnings and payouts).
+  hostId:    { type: mongoose.Schema.Types.ObjectId, ref: 'User', index: true },
   guestId:   { type: mongoose.Schema.Types.ObjectId, ref: 'User',    required: true, index: true },
 
   checkInDate:  { type: Date, required: true },
@@ -30,6 +32,67 @@ const bookingSchema = new mongoose.Schema({
   serviceFeePaise: { type: Number, default: 0 },
   currency:        { type: String, default: 'INR' },
 
+  // Tax facts as they were when booked, for GST and TDS reports. Hosts can
+  // later change their GST status and listings can be deleted, so these are
+  // copied rather than looked up.
+  taxSnapshot: {
+    propertyState:     { type: String },
+    propertyStateCode: { type: String }, // 2-digit GST state code
+    hostGstin:         { type: String },
+    hostPanLast4:      { type: String },
+    hostEntityType:    { type: String },
+    hostStateCode:     { type: String }, // host's billing state: where GST on commission is due
+  },
+
+  // Tax document numbers (services/invoiceNumber.service.js), set only while tax is on.
+  invoices: {
+    stay:       { type: String },   // to the guest, when the platform owes the stay GST
+    commission: { type: String },   // to the host, for the commission
+    creditNotes: [{
+      number:       { type: String },
+      for:          { type: String, enum: ['stay', 'commission'] }, // which invoice it reduces
+      refundPaise:  { type: Number }, // stay notes: what the guest got back
+      taxablePaise: { type: Number }, // reduction in taxable value
+      gstPaise:     { type: Number }, // reduction in GST
+      issuedAt:     { type: Date },
+    }],
+  },
+
+  // Full money breakdown, fixed when the booking is ordered (services/pricing.service.js).
+  // taxPaise above equals pricing.stayGstPaise. Bookings made before this existed have none.
+  pricing: {
+    nights:             { type: Number },
+    nightlyPricePaise:  { type: Number },
+    subtotalPaise:      { type: Number },
+    stayGstRatePct:     { type: Number },
+    stayGstPaise:       { type: Number },
+    guestTotalPaise:    { type: Number },
+    gstLiability:       { type: String, enum: ['none', 'platform', 'host'] },
+    commissionPct:      { type: Number },
+    commissionGstPct:   { type: Number },
+    tdsPct:             { type: Number },
+    tcsPct:             { type: Number },
+    commissionPaise:    { type: Number },
+    commissionGstPaise: { type: Number },
+    tdsPaise:           { type: Number },
+    tcsPaise:           { type: Number },
+    stayGstToHostPaise: { type: Number },
+    hostPayoutPaise:    { type: Number },
+    platformRetainsPaise: { type: Number },
+    // Set when the booking is cancelled: the host's share of what wasn't refunded.
+    settlement: {
+      keptSubtotalPaise:  { type: Number },
+      keptStayGstPaise:   { type: Number },
+      commissionPaise:    { type: Number },
+      commissionGstPaise: { type: Number },
+      tdsPaise:           { type: Number },
+      tcsPaise:           { type: Number },
+      stayGstToHostPaise: { type: Number },
+      hostPayoutPaise:    { type: Number },
+      settledAt:          { type: Date },
+    },
+  },
+
   // razorpay (denormalised onto the booking per spec)
   razorpayOrderId:   { type: String, index: true },
   razorpayPaymentId: { type: String, sparse: true, unique: true }, // idempotency
@@ -47,6 +110,9 @@ const bookingSchema = new mongoose.Schema({
   cancellationReason: { type: String },
   cancelledByAdminId: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
   refundAmountPaise:  { type: Number, default: 0 },
+  // Part of refundAmountPaise the platform paid for (an admin's goodwill
+  // refund): it does not reduce what the host earns.
+  platformBorneRefundPaise: { type: Number, default: 0 },
   refundStatus:       { type: String }, // 'initiated' | 'processed' | 'failed'
   razorpayRefundId:   { type: String },
 

@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const REGION = process.env.AWS_REGION;
@@ -26,4 +26,8 @@ const presignPut = async({ key, contentType, expiresIn = 60 * 5 }) => {
   return { key, url, publicUrl: publicUrlFor(key) };
 };
 
-export { presignPut, publicUrlFor, REGION, BUCKET, s3 };
+/** Short-lived link to read a private object. */
+const presignGet = async({ key, expiresIn = 60 * 5 }) =>
+  getSignedUrl(s3, new GetObjectCommand({ Bucket: BUCKET, Key: key }), { expiresIn });
+
+export { presignPut, presignGet, publicUrlFor, REGION, BUCKET, s3 };

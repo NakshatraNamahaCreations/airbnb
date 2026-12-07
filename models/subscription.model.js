@@ -4,7 +4,32 @@ const SUBSCRIPTION_STATUS = ['pending_payment', 'active', 'expired', 'cancelled'
 
 const subscriptionSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
-  plan:   { type: String, required: true }, // matches a key in SUBSCRIPTION_PLANS
+  plan:   { type: String, required: true }, // 'host_plan' (or the retired 'premium_monthly')
+
+  // What was sold, copied from platform settings when ordered, so a later
+  // price or length change never alters this row.
+  planOptionId:  { type: String },          // which of the admin's plans (unset on grants and older rows)
+  planName:      { type: String },
+  basePaise:     { type: Number },          // price before GST
+  gstPaise:      { type: Number, default: 0 },
+  gstRatePct:    { type: Number, default: 0 },
+  durationCount: { type: Number },
+  durationUnit:  { type: String, enum: ['month', 'year'] },
+  invoiceNumber: { type: String },
+  // Host's GST state (from their tax details) when ordered: where the GST on
+  // the plan is due.
+  billingStateCode: { type: String },
+
+  // Refunds of this payment (admin or Razorpay dashboard). A full refund
+  // cancels the period it paid for; a partial one leaves it active.
+  refundedPaise: { type: Number, default: 0 },
+  creditNotes: [{
+    number:       { type: String },
+    refundPaise:  { type: Number },
+    taxablePaise: { type: Number },
+    gstPaise:     { type: Number },
+    issuedAt:     { type: Date },
+  }],
 
   status: { type: String, enum: SUBSCRIPTION_STATUS, default: 'pending_payment', index: true },
 

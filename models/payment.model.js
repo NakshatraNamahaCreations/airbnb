@@ -10,7 +10,7 @@ const paymentSchema = new mongoose.Schema({
   status: { type: String, enum: PAYMENT_STATUS, default: 'created', index: true },
   provider: { type: String, default: 'razorpay' },
   razorpayOrderId: { type: String },
-  razorpayPaymentId: { type: String },
+  razorpayPaymentId: { type: String, index: { unique: true, sparse: true } },
   razorpaySignature: { type: String },
   refundedAmount: { type: Number, default: 0 },
   refunds: [{

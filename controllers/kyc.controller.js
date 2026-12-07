@@ -1,4 +1,5 @@
 import axios from "axios";
+import mongoose from "mongoose";
 import User from "../models/user.model.js";
 import { findAadhaarOwner, claimAadhaar, releaseAadhaarClaim } from "../services/aadhaarGuard.service.js";
 
@@ -161,9 +162,6 @@ const initiateKyc = async (req, res) => {
     user.meonKyc = {
       clientToken,
       state,
-    
-      status: "token_generated",
-      startedAt: new Date(),
       status: "link_generated",
       lastInitiatedAt: new Date()
     };
@@ -210,12 +208,26 @@ const meonCallback = async (req, res) => {
     });
   }
 
-   const user = await User.findById(userId);
+  if (!userId || !mongoose.Types.ObjectId.isValid(String(userId))) {
+    return res.status(400).json({ message: "Invalid callback" });
+  }
 
- 
+  const user = await User.findById(userId).select('+meonKyc.clientToken +meonKyc.state');
+
   if (!user) {
     console.log("user not found: ")
     return res.status(404).json({ message: "User not found" });
+  }
+
+  // This endpoint is reached by a browser redirect, so it can't carry the
+  // user's login. Instead, only accept the callback for the DigiLocker session
+  // this same user started: otherwise anyone with a valid Meon token could
+  // attach their KYC result (Aadhaar, PAN) to someone else's account.
+  const sessionToken = user.meonKyc?.clientToken;
+  const sessionState = user.meonKyc?.state;
+  if (!sessionToken || sessionToken !== String(client_token) || String(sessionState || '') !== String(state)) {
+    console.log(`KYC callback rejected for user ${user._id}: session mismatch`);
+    return res.status(403).json({ code: "kyc_session_mismatch", message: "kyc_session_mismatch" });
   }
 
 
@@ -288,14 +300,15 @@ const meonCallback = async (req, res) => {
 user.aadhaar=true;
     // Update user
     user.meonKyc = {
-      ...user.meonKyc,
+      ...(user.meonKyc?.toObject?.() || {}),
       failureReason: undefined,
       aadhaar,
       pan,
-      kycData,          // full response for audit/log
       status: "verified",
-      verifiedAt: new Date(),
-      updatedAt: new Date(),
+      completedAt: new Date(),
+      // The session is used up: the same callback link can't be replayed.
+      clientToken: undefined,
+      state: undefined,
     };
 
     try {

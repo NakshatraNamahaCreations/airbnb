@@ -1,4 +1,8 @@
 import asyncHandler from '../middlewares/asyncHandler.js';
+import settingsService from '../services/settings.service.js';
+import pricingService from '../services/pricing.service.js';
+import listingVisibility from '../services/listingVisibility.service.js';
+import availability from '../services/availability.service.js';
 import { AuthError, NotFoundError } from '../utils/error.js';
 import { apiLogger } from '../utils/logger.js';
 import Listing from '../models/listing.model.js';
@@ -9,7 +13,7 @@ import Booking from '../models/booking.model.js';
 import Favorite from '../models/favorite.model.js';
 import Feedback from '../models/feedback.model.js';
 import dayjs from 'dayjs';
-import { parsePagination, buildPaginationMeta } from '../utils/pagination.js';
+import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
 
 
 
@@ -47,7 +51,7 @@ const registerListing = asyncHandler(async(req, res) => {
     return res.status(422).json({ message: 'maxGuests must be at least 1' });
   }
 
-  const host = await User.findById(hostId).select('roles status').lean();
+  const host = await User.findById(hostId).select('roles status hostProfile.subscriptionActiveUntil').lean();
   if (!host) return res.status(404).json({ message: 'host user not found' });
   if (host.status !== 'active') return res.status(400).json({ message: 'host user is not active' });
   if (!host.roles?.includes('host')) {
@@ -75,6 +79,7 @@ const registerListing = asyncHandler(async(req, res) => {
     houseRules,
     safetyAndProperty,
     status,
+    hostSubActiveUntil: host.hostProfile?.subscriptionActiveUntil,
   });
 
   await newListing.save();
@@ -86,6 +91,15 @@ const getMyListings = asyncHandler(async(req, res) => {
   const { userId } = req;
 
   const listings = await Listing.find({ hostId: userId }).lean();
+
+  // The commission each listing is charged at today, so hosts can see their cut.
+  const [settings, host] = await Promise.all([
+    settingsService.get(),
+    User.findById(userId).select('hostProfile.commissionPct').lean(),
+  ]);
+  for (const l of listings) {
+    l.effectiveCommissionPct = pricingService.resolveCommissionPct({ listing: l, host, settings });
+  }
 
 
   res.status(200).json({
@@ -103,6 +117,27 @@ const getMyListings = asyncHandler(async(req, res) => {
  * Self-serve listing creation by a host. The listing is owned by the caller and
  * always starts in `pending_review` — admins approve before it goes live.
  */
+/**
+ * Checks the host-supplied property-proof key and registration number.
+ * The key must be one this host uploaded (under their own private folder),
+ * so a host can't point their listing at someone else's document.
+ * Returns an error message, or null when valid.
+ */
+const checkHostDocuments = (body, userId) => {
+  const key = body.propertyProofKey;
+  if (key !== undefined && key !== null && key !== '') {
+    const prefix = `host-docs/${userId}/property-proof_`;
+    if (typeof key !== 'string' || !key.startsWith(prefix) || key.includes('..')) {
+      return 'propertyProofKey is not a document you uploaded';
+    }
+  }
+  const reg = body.registrationNumber;
+  if (reg !== undefined && reg !== null && (typeof reg !== 'string' || reg.length > 60)) {
+    return 'registrationNumber must be text of at most 60 characters';
+  }
+  return null;
+};
+
 const createMyListing = asyncHandler(async(req, res) => {
   const { userId } = req;
   const {
@@ -124,7 +159,12 @@ const createMyListing = asyncHandler(async(req, res) => {
     houseRules = [],
     safetyAndProperty = [],
     cancellationPolicy = 'moderate',
+    propertyProofKey,
+    registrationNumber,
   } = req.body;
+
+  const docError = checkHostDocuments(req.body, userId);
+  if (docError) return res.status(422).json({ message: docError });
 
   // Basic required-field validation (Mongoose enums enforce state/amenities).
   if (!title || !address || !city || !state || !pincode) {
@@ -164,8 +204,11 @@ const createMyListing = asyncHandler(async(req, res) => {
     houseRules,
     safetyAndProperty,
     cancellationPolicy,
+    propertyProofKey: propertyProofKey || undefined,
+    registrationNumber: registrationNumber ? registrationNumber.trim() : undefined,
     // Hosts cannot self-publish; admin moderation is required.
     status: 'pending_review',
+    hostSubActiveUntil: req.user?.hostProfile?.subscriptionActiveUntil,
   });
 
   await newListing.save();
@@ -194,6 +237,8 @@ const HOST_EDITABLE_FIELDS = [
   'houseRules',
   'safetyAndProperty',
   'cancellationPolicy',
+  'propertyProofKey',
+  'registrationNumber',
 ];
 
 /**
@@ -216,6 +261,9 @@ const updateMyListing = asyncHandler(async(req, res) => {
   if (String(listing.hostId) !== String(userId)) {
     return res.status(403).json({ code: 'forbidden', message: 'You do not own this listing' });
   }
+
+  const docError = checkHostDocuments(req.body, userId);
+  if (docError) return res.status(422).json({ message: docError });
 
   const updateData = {};
   for (const key of HOST_EDITABLE_FIELDS) {
@@ -263,13 +311,15 @@ const deleteMyListing = asyncHandler(async(req, res) => {
 
 const getAllListings = asyncHandler(async(req, res) => {
   const { page, limit, skip, sort, q } = parsePagination(req.query);
-  const filter = {};
+  // Guests only ever see listings that are live (admins list every status
+  // through /admin/listings).
+  const visible = await listingVisibility.rules();
+  const filter = { ...visible.filter };
   if (q) filter.$or = [
-    { title:   { $regex: q, $options: 'i' } },
-    { city:    { $regex: q, $options: 'i' } },
-    { address: { $regex: q, $options: 'i' } },
+    { title:   { $regex: escapeRegex(q), $options: 'i' } },
+    { city:    { $regex: escapeRegex(q), $options: 'i' } },
+    { address: { $regex: escapeRegex(q), $options: 'i' } },
   ];
-  if (req.query.status) filter.status = req.query.status;
 
   const [listings, total] = await Promise.all([
     Listing.find(filter).sort(sort).skip(skip).limit(limit).lean(),
@@ -304,19 +354,19 @@ const searchListings = asyncHandler(async(req, res) => {
   const skip = (page - 1) * limit;
 
 
-  let filter = {};
+  const visible = await listingVisibility.rules();
+  let filter = { ...visible.filter };
 
-  // If dates provided, exclude listings that are blocked/fully_booked/maintenance overlapping those dates
+  // If dates provided, exclude listings already booked for any of those nights.
+  // Only confirmed bookings hold dates; cancelled, expired and unpaid ones don't.
   if (checkInDate && checkOutDate) {
     const start = new Date(checkInDate);
     const end = new Date(checkOutDate);
 
-    // const blockingStatuses = ['fully_booked', 'blocked', 'maintenance'];
-
     const blocked = await Booking.find({
-      // status: { $in: blockingStatuses },
-      checkInDate: { $lte: end },
-      checkOutDate: { $gte: start },
+      status: { $in: availability.HOLDING_STATUSES },
+      checkInDate: { $lt: end },
+      checkOutDate: { $gt: start },
     }).distinct('listingId');
 
     if (blocked.length > 0) {
@@ -417,6 +467,20 @@ console.log("userId",userId)
 
   if (!listing) {
     throw new NotFoundError('listing doesnt exist');
+  }
+
+  // A listing that isn't live is visible only to its own host, and to guests
+  // who have booked it (they still need its details and address).
+  const isOwner = String(listing.hostId?._id || listing.hostId) === String(userId);
+  const visible = await listingVisibility.rules();
+  if (!visible.isPublic(listing) && !isOwner) {
+    const hasBooking = await Booking.countDocuments({
+      listingId: listing._id,
+      guestId: userId,
+      status: { $in: ['confirmed', 'accepted', 'completed', 'cancelled', 'cancelled_by_admin', 'no_show'] },
+      confirmedAt: { $exists: true }, // a stay that was actually theirs
+    });
+    if (!hasBooking) throw new NotFoundError('listing doesnt exist');
   }
 
   const user = await User.findByIdAndUpdate(userId, {
@@ -572,7 +636,6 @@ const recentlyViewed = asyncHandler(async(req, res) => {
     .populate('recentlyViewed.listing') // populate listing docs
     .lean();
 
-  console.log('user: ', user);
 
 
   // // populate recentviewed with listing
@@ -584,6 +647,9 @@ const recentlyViewed = asyncHandler(async(req, res) => {
   // );
 
   if (user && user.recentlyViewed) {
+    // Drop listings that were deleted or are no longer live.
+    const visible = await listingVisibility.rules();
+    user.recentlyViewed = user.recentlyViewed.filter((item) => visible.isPublic(item.listing));
     // Sort the recentlyViewed array by viewedAt (latest viewed first)
     user.recentlyViewed.sort((a, b) => new Date(b.viewedAt) - new Date(a.viewedAt));
   }
@@ -600,6 +666,7 @@ const recentlyViewed = asyncHandler(async(req, res) => {
 // Get all listings near a user (or a given location)
 const getNearbyListings = asyncHandler(async(req, res) => {
   const { latitude, longitude, radius } = req.query; // Radius in meters
+  const visible = await listingVisibility.rules();
 
   const nearbyListings = await Listing.aggregate([
     {
@@ -611,6 +678,7 @@ const getNearbyListings = asyncHandler(async(req, res) => {
         distanceField: 'distance', // Field to store the calculated distance
         maxDistance: parseInt(radius), // Limit the search by radius (in meters)
         spherical: true, // Use spherical geometry for accurate distance calculation
+        query: visible.filter,
       },
     },
   ]);

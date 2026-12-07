@@ -1,34 +1,86 @@
 import mongoose from 'mongoose';
 import Feedback from '../models/feedback.model.js';
 import Listing from '../models/listing.model.js';
-import { NotFoundError } from '../utils/error.js';
+import Booking from '../models/booking.model.js';
 
 // Add or update feedback (rating + review)
-const addFeedback = async(req, res) => {
+/**
+ * Who may review a listing:
+ *   - a guest whose stay there is over (a completed booking, or a confirmed
+ *     one whose check-out day has arrived)
+ *   - never the listing's own host
+ * Ratings are whole numbers from 1 to 5; the written review is optional.
+ *
+ * POST creates or replaces the guest's review; PUT changes it (only the
+ * fields sent). Both check the same rules.
+ */
+const STAY_DONE = ['completed', 'confirmed', 'accepted'];
+const MAX_TEXT = 1000;
+
+const reject = (res, status, code, message) => res.status(status).json({ code, message });
+
+const saveReview = async (req, res, { partial }) => {
   try {
     const { listingId } = req.params;
-    const { rating, reviewText } = req.body;
     const { userId } = req;
+    if (!mongoose.Types.ObjectId.isValid(listingId)) return reject(res, 400, 'invalid_listing', 'Invalid listing');
 
-    const listing = await Listing.findById(listingId);
-    if (!listing) throw new NotFoundError('Listing not found');
+    const body = req.body || {};
+    const update = {};
 
-    const newFeedback = await Feedback.findOneAndUpdate(
+    if (body.rating !== undefined || !partial) {
+      const rating = Number(body.rating);
+      if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+        return reject(res, 422, 'invalid_rating', 'Rating must be a whole number from 1 to 5');
+      }
+      update.rating = rating;
+    }
+    if (body.reviewText !== undefined || !partial) {
+      const text = typeof body.reviewText === 'string' ? body.reviewText.trim() : '';
+      if (text.length > MAX_TEXT) return reject(res, 422, 'review_too_long', `Review must be at most ${MAX_TEXT} characters`);
+      update.reviewText = text;
+    }
+    if (Object.keys(update).length === 0) return reject(res, 422, 'nothing_to_update', 'Send a rating or a review');
+
+    const listing = await Listing.findById(listingId).select('hostId').lean();
+    if (!listing) return reject(res, 404, 'listing_not_found', 'Listing not found');
+
+    if (String(listing.hostId) === String(userId)) {
+      return reject(res, 403, 'own_listing', 'Hosts cannot review their own listing');
+    }
+
+    const stayed = await Booking.exists({
+      guestId: userId,
+      listingId,
+      $or: [
+        { status: 'completed' },
+        { status: { $in: STAY_DONE }, checkOutDate: { $lte: new Date() } },
+      ],
+    });
+    if (!stayed) {
+      return reject(res, 403, 'review_requires_stay', 'You can review a place only after your stay there');
+    }
+
+    // A PUT that changes only the text of a review that doesn't exist yet
+    // would create one without a rating.
+    if (partial && update.rating === undefined && !(await Feedback.exists({ user: userId, listing: listingId }))) {
+      return reject(res, 422, 'invalid_rating', 'Rating must be a whole number from 1 to 5');
+    }
+
+    const review = await Feedback.findOneAndUpdate(
       { user: userId, listing: listingId },
-      { rating: parseInt(rating), reviewText },
-      { upsert: true, new: true, setDefaultsOnInsert: true },
+      { $set: update },
+      { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
     );
 
-    res.status(201).json({
-      message: 'Feedback added/updated successfully',
-      data: newFeedback,
-    });
+    return res.status(partial ? 200 : 201).json({ message: 'Feedback added/updated successfully', data: review });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return res.status(500).json({ code: 'internal_error', message: err.message });
   }
 };
 
-// Get all feedback for a listing
+const addFeedback = (req, res) => saveReview(req, res, { partial: false });
+
 const getFeedbacks = async(req, res) => {
   try {
     const { listingId } = req.params;
@@ -66,48 +118,12 @@ const getListingAverageRating = async(req, res) => {
 };
 
 
-/*
-* if feedback doesnt exist im creating it
-*/
-const updateFeedback = async(req, res) => {
-  try {
-    const { listingId } = req.params;
-    const { rating, reviewText } = req.body;
-    const { userId } = req;
-
-    const filter = {};
-
-    if (rating) filter.rating = parseInt(rating);
-    if (reviewText) filter.reviewText = reviewText;
-
-    console.log('filter: ', filter);
-
-    const listing = await Listing.findById(listingId);
-    if (!listing) throw new NotFoundError('Listing not found');
-
-    const newFeedback = await Feedback.findOneAndUpdate(
-      { user: userId, listing: listingId },
-      // { rating: parseInt(rating), reviewText },
-      filter,
-      { upsert: true, new: true, setDefaultsOnInsert: true },
-    );
-
-    res.status(200).json({
-      message: 'Feedback added/updated successfully',
-      data: newFeedback,
-    });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
+const updateFeedback = (req, res) => saveReview(req, res, { partial: true });
 
 const deleteFeedback = async(req, res) => {
   try {
     const { listingId } = req.params;
     const { userId } = req;
-
-    const listing = await Listing.findById(listingId);
-    if (!listing) throw new NotFoundError('Listing not found');
 
     const newFeedback = await Feedback.findOneAndDelete(
       { user: userId, listing: listingId },

@@ -42,6 +42,18 @@ const listingSchema = new mongoose.Schema({
   approvedAt: { type: Date },
   approvedByAdminId: { type: mongoose.Types.ObjectId, ref: 'Admin' },
 
+  // Copy of the host's plan end date (kept in step by hostPlan.service), so
+  // guest-facing queries can hide listings of hosts without an active plan.
+  hostSubActiveUntil: { type: Date, index: true },
+
+  // Proof the host may rent this place out (ownership document or the
+  // owner's NOC): a private storage key, viewed by admins through a short-lived link.
+  propertyProofKey: { type: String },
+  // State tourism / homestay registration or trade licence number, if any.
+  registrationNumber: { type: String },
+  // Commission % for this listing only, overriding the host's and the default.
+  commissionPct: { type: Number, min: 0, max: 100 },
+
   // Refund policy tier; snapshotted onto the booking at order time.
   cancellationPolicy: {
     type: String,

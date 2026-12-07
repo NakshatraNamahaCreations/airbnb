@@ -7,7 +7,11 @@ const featuredAreaSchema = new mongoose.Schema({
     coordinates: { type: [Number], required: true },
   },
   radiusKm: { type: Number, default: 3 },
-  imageUrl: String,
+  imageUrl: String, // not shown in the app; kept for older records
+  // Switched off: kept, but left out of the app's home screen.
+  active: { type: Boolean, default: true },
+  // Position on the app's home screen, lowest first.
+  order: { type: Number, default: 0 },
 }, { timestamps: true });
 
 featuredAreaSchema.index({ location: '2dsphere' });

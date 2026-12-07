@@ -1,5 +1,6 @@
 import express from 'express';
 import {
+  getPlan,
   createSubscriptionOrder,
   verifySubscriptionPayment,
   getMySubscription,
@@ -10,6 +11,7 @@ const router = express.Router();
 
 router.use(authenticate);
 
+router.get('/plan', getPlan);
 router.post('/order', createSubscriptionOrder);
 router.post('/verify', verifySubscriptionPayment);
 router.get('/me', getMySubscription);

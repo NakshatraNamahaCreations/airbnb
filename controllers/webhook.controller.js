@@ -7,6 +7,8 @@ import PaymentEvent from '../models/paymentEvent.model.js';
 import Booking from '../models/booking.model.js';
 import Subscription from '../models/subscription.model.js';
 import Payment from '../models/payment.model.js';
+import bookingLifecycle from '../services/bookingLifecycle.service.js';
+import hostPlan from '../services/hostPlan.service.js';
 
 /**
  * POST /api/v1/payments/razorpay/webhook
@@ -116,64 +118,44 @@ const handlePaymentCaptured = async (payload) => {
   // Try to match a booking by order id
   const booking = await Booking.findOne({ razorpayOrderId });
   if (booking) {
-    // Confirm only if not already confirmed (verify endpoint will usually beat us)
-    if (booking.status === 'pending_payment' && Number(amount) === Number(booking.amountPaise)) {
-      booking.status = 'confirmed';
-      booking.razorpayPaymentId = razorpayPaymentId;
-      booking.confirmedAt = new Date();
-      booking.expiresAt = undefined;
-      await booking.save();
+    if (Number(amount) !== Number(booking.amountPaise)) {
+      apiLogger.warn('webhook payment.captured amount mismatch', {
+        bookingId: String(booking._id), razorpayPaymentId, amount, expected: booking.amountPaise,
+      });
+      return;
     }
-    await Payment.findOneAndUpdate(
-      { razorpayPaymentId },
-      {
-        $set: {
-          bookingId: booking._id,
-          userId: booking.guestId,
-          amount,
-          currency: booking.currency,
-          status: 'captured',
-          provider: 'razorpay',
-          razorpayOrderId,
-          razorpayPaymentId,
-          capturedAt: new Date(),
-        },
-      },
-      { upsert: true, new: true },
-    );
+    // Same path as the app's /verify: re-checks the dates and, when someone
+    // else already holds them, refunds this payment in full.
+    const result = await bookingLifecycle.confirmPaidBooking({
+      bookingId: booking._id,
+      razorpayOrderId,
+      razorpayPaymentId,
+    });
+    apiLogger.info('webhook payment.captured handled', {
+      bookingId: String(booking._id), outcome: result.outcome,
+    });
     return;
   }
 
   // Otherwise try a subscription
   const sub = await Subscription.findOne({ razorpayOrderId });
-  if (sub && sub.status === 'pending_payment' && Number(amount) === Number(sub.amountPaise)) {
-    const now = new Date();
-    const days = 30; // premium_monthly; if more plans, look up by sub.plan
-    sub.status = 'active';
-    sub.razorpayPaymentId = razorpayPaymentId;
-    sub.activeFrom = now;
-    sub.activeUntil = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
-    sub.lastPaymentAt = now;
-    sub.expiresAt = undefined;
-    await sub.save();
-
-    await Payment.findOneAndUpdate(
-      { razorpayPaymentId },
-      {
-        $set: {
-          userId: sub.userId,
-          amount,
-          currency: sub.currency,
-          status: 'captured',
-          provider: 'razorpay',
-          razorpayOrderId,
-          razorpayPaymentId,
-          capturedAt: now,
-          meta: { kind: 'subscription', plan: sub.plan, subscriptionId: String(sub._id) },
-        },
-      },
-      { upsert: true, new: true },
-    );
+  if (sub) {
+    if (Number(amount) !== Number(sub.amountPaise)) {
+      apiLogger.warn('webhook payment.captured subscription amount mismatch', {
+        subscriptionId: String(sub._id), razorpayPaymentId, amount, expected: sub.amountPaise,
+      });
+      return;
+    }
+    // Same path as the app's /verify: length comes from the plan copied onto
+    // the row, and an existing plan is extended, not overwritten.
+    const result = await hostPlan.activatePaid({
+      subscriptionId: sub._id,
+      razorpayOrderId,
+      razorpayPaymentId,
+    });
+    apiLogger.info('webhook payment.captured subscription handled', {
+      subscriptionId: String(sub._id), outcome: result.outcome,
+    });
   }
 };
 
@@ -210,22 +192,43 @@ const handlePaymentFailed = async (payload) => {
 const handleRefundProcessed = async (payload) => {
   const r = payload?.refund?.entity;
   if (!r) return;
-  const { id: refundId, payment_id: razorpayPaymentId, amount, status } = r;
+  const { id: refundId, payment_id: razorpayPaymentId, amount, status, notes } = r;
 
-  await Payment.findOneAndUpdate(
-    { razorpayPaymentId, 'refunds.refundId': refundId },
-    { $set: { 'refunds.$.status': status } },
-  );
+  // Refunds started from our own API are already recorded; one started in the
+  // Razorpay dashboard is recorded here. Either way it is counted once.
+  const isNew = await bookingLifecycle.recordRefundOnPayment({
+    razorpayPaymentId,
+    refundId,
+    amountPaise: amount,
+    reason: notes?.reason || '',
+    status,
+  });
+  if (!isNew) {
+    await Payment.findOneAndUpdate(
+      { razorpayPaymentId, 'refunds.refundId': refundId },
+      { $set: { 'refunds.$.status': status } },
+    );
+  }
 
-  // Mirror onto booking
+  // A host-plan payment refunded from the Razorpay dashboard: same rules as
+  // an admin refund (a full refund ends that plan period).
+  const paid = await Payment.findOne({ razorpayPaymentId }).lean();
+  if (paid?.meta?.kind === 'subscription' && paid.meta.subscriptionId) {
+    await hostPlan.applyRefund({ subscriptionId: paid.meta.subscriptionId, totalRefundedPaise: paid.refundedAmount || 0 });
+    return;
+  }
+
+  // Mirror onto booking. The Payment record is the single total of refunds.
   const booking = await Booking.findOne({ razorpayPaymentId });
   if (booking) {
-    booking.refundStatus = status;
-    booking.razorpayRefundId = refundId;
-    if (status === 'processed' || status === 'completed') {
-      booking.refundAmountPaise = Number(amount);
+    await Booking.updateOne({ _id: booking._id }, { $set: { refundStatus: status, razorpayRefundId: refundId } });
+    // A refund we didn't start (e.g. from the Razorpay dashboard) also changes
+    // what the host is owed. Ours were already settled when we made them.
+    if (isNew) await bookingLifecycle.resettleAfterRefund(booking._id);
+    else {
+      const payment = await Payment.findOne({ razorpayPaymentId }).lean();
+      if (payment) await Booking.updateOne({ _id: booking._id }, { $set: { refundAmountPaise: payment.refundedAmount || 0 } });
     }
-    await booking.save();
   }
 };
 

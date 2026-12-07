@@ -21,7 +21,10 @@ import kycRoutes from "./routes/kyc.routes.js";
 import ipvRoutes from "./routes/ipv.routes.js";
 import subscriptionRoutes from "./routes/subscription.routes.js";
 import webhookRoutes from "./routes/webhook.routes.js";
+import hostRoutes from "./routes/host.routes.js";
+import invoiceRoutes from "./routes/invoice.routes.js";
 import expiryJob from "./services/expiryJob.service.js";
+import availability from "./services/availability.service.js";
 
 const PORT = process.env.PORT || 9000;
 
@@ -82,6 +85,8 @@ app.use(
     credentials: true,
     methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
+    // Let the admin panel read file names and the skipped-payouts count on downloads.
+    exposedHeaders: ["Content-Disposition", "X-Skipped-Payouts"],
   }),
 );
 
@@ -99,6 +104,8 @@ app.use("/api/v1/feedbacks", feedbackRoutes);
 app.use("/api/v1/identity-verifications", kycRoutes);
 app.use("/api/v1/ipv-verifications", ipvRoutes);
 app.use("/api/v1/subscriptions", subscriptionRoutes);
+app.use("/api/v1/hosts", hostRoutes);
+app.use("/api/v1/invoices", invoiceRoutes);
 
 app.get("/", (req, res) => {
   return res.status(200).json({ message: "Hello from air-bnb clone v1" });
@@ -139,4 +146,11 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`🚀 Server is running on port ${PORT}`);
   expiryJob.start();
+  // Give bookings confirmed before the double-booking guard existed their
+  // night rows. Does nothing once they all have them.
+  availability.backfillNights()
+    .then((r) => {
+      if (r.conflicts) console.warn(`availability backfill: ${r.conflicts} overlapping bookings need review`);
+    })
+    .catch((err) => console.error("availability backfill failed:", err.message));
 });

@@ -8,13 +8,14 @@ import Listing from '../models/listing.model.js';
 import Booking from '../models/booking.model.js';
 import Payment from '../models/payment.model.js';
 import Feedback from '../models/feedback.model.js';
-import AuditLog from '../models/auditLog.model.js';
 import Subscription from '../models/subscription.model.js';
 import { SUBSCRIPTION_PLANS } from '../constants/payment.js';
 import { generateAdminToken } from '../utils/createToken.js';
-import { parsePagination, buildPaginationMeta } from '../utils/pagination.js';
+import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
 import { writeAudit } from '../utils/auditLogger.js';
 import razorpayService from '../services/razorpay.service.js';
+import bookingLifecycle from '../services/bookingLifecycle.service.js';
+import hostPlan from '../services/hostPlan.service.js';
 import { markUserDeleted, markUserSuspended, releaseIfDeleted, findEmailOwner } from '../services/userStatus.service.js';
 
 const isOid = (s) => mongoose.Types.ObjectId.isValid(s);
@@ -29,7 +30,10 @@ const adminLogin = async (req, res) => {
     if (!email || !password) {
       return res.status(422).json({ message: 'email and password required' });
     }
-    const admin = await Admin.findOne({ email });
+    // Exact match first; then the same address in any letter case.
+    const typed = String(email).trim();
+    const admin = (await Admin.findOne({ email: typed }))
+      || (await Admin.findOne({ email: { $regex: `^${escapeRegex(typed)}$`, $options: 'i' } }));
     if (!admin) return res.status(401).json({ message: 'invalid credentials' });
     if (admin.status === 'suspended') {
       return res.status(403).json({ message: 'admin account suspended' });
@@ -90,134 +94,22 @@ const updateMe = async (req, res) => {
 };
 
 /* -------------------------------------------------------------------------- */
-/* ADMIN MANAGEMENT (super_admin only)                                        */
-/* -------------------------------------------------------------------------- */
-
-const listAdmins = async (req, res) => {
-  try {
-    const { page, limit, skip, sort, q } = parsePagination(req.query);
-    const filter = {};
-    if (q) {
-      filter.$or = [
-        { email: { $regex: q, $options: 'i' } },
-        { name: { $regex: q, $options: 'i' } },
-      ];
-    }
-    if (req.query.role) filter.role = req.query.role;
-    if (req.query.status) filter.status = req.query.status;
-
-    const [items, total] = await Promise.all([
-      Admin.find(filter).select('-password').sort(sort).skip(skip).limit(limit).lean(),
-      Admin.countDocuments(filter),
-    ]);
-    return res.status(200).json({ data: items, pagination: buildPaginationMeta(total, page, limit) });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
-const createAdmin = async (req, res) => {
-  try {
-    const { email, password, name, phone, role = 'admin' } = req.body || {};
-    if (!email || !password) return res.status(422).json({ message: 'email and password required' });
-    if (!['super_admin', 'admin', 'support'].includes(role)) {
-      return res.status(422).json({ message: 'invalid role' });
-    }
-    const existing = await Admin.findOne({ email }).lean();
-    if (existing) return res.status(409).json({ message: 'admin already exists' });
-
-    const passwordHash = await bcrypt.hash(String(password), 10);
-    const admin = await Admin.create({ email, password: passwordHash, name, phone, role });
-    const safe = admin.toObject(); delete safe.password;
-
-    await writeAudit(req, { action: 'admin.create', target: { model: 'Admin', id: admin._id }, payload: { email, role } });
-    return res.status(201).json({ message: 'admin created', data: safe });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
-const updateAdmin = async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-
-    const { name, phone, role, password, status } = req.body || {};
-    const updates = {};
-    if (typeof name === 'string') updates.name = name;
-    if (typeof phone === 'string') updates.phone = phone;
-    if (role && ['super_admin', 'admin', 'support'].includes(role)) updates.role = role;
-    if (status && ['active', 'suspended'].includes(status)) updates.status = status;
-    if (typeof password === 'string' && password) updates.password = await bcrypt.hash(String(password), 10);
-
-    const admin = await Admin.findByIdAndUpdate(id, { $set: updates }, { new: true }).select('-password');
-    if (!admin) return res.status(404).json({ message: 'admin not found' });
-
-    await writeAudit(req, { action: 'admin.update', target: { model: 'Admin', id }, payload: { fields: Object.keys(updates) } });
-    return res.status(200).json({ message: 'updated', data: admin });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
-const deleteAdmin = async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    if (String(req.adminId) === String(id)) {
-      return res.status(400).json({ message: 'cannot delete yourself' });
-    }
-    const admin = await Admin.findByIdAndDelete(id);
-    if (!admin) return res.status(404).json({ message: 'admin not found' });
-    await writeAudit(req, { action: 'admin.delete', target: { model: 'Admin', id } });
-    return res.status(200).json({ message: 'deleted' });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
-/* -------------------------------------------------------------------------- */
 /* USERS                                                                      */
 /* -------------------------------------------------------------------------- */
-
-const getAllUsers = async (req, res) => {
-  try {
-    const { page, limit, skip, sort, q } = parsePagination(req.query);
-    const filter = {};
-    if (q) {
-      filter.$or = [
-        { name:  { $regex: q, $options: 'i' } },
-        { email: { $regex: q, $options: 'i' } },
-        { phone: { $regex: q, $options: 'i' } },
-        { deletedPhone: { $regex: q, $options: 'i' } },
-        { deletedEmail: { $regex: q, $options: 'i' } },
-      ];
-    }
-    if (req.query.role) filter.roles = req.query.role;
-    if (req.query.status) filter.status = req.query.status;
-    if (req.query.kycStatus) filter['meonKyc.status'] = req.query.kycStatus;
-
-    const [items, total] = await Promise.all([
-      User.find(filter).sort(sort).skip(skip).limit(limit).lean(),
-      User.countDocuments(filter),
-    ]);
-    return res.status(200).json({
-      message: 'Users fetched successfully',
-      data: items,
-      pagination: buildPaginationMeta(total, page, limit),
-    });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
 
 const getUserById = async (req, res) => {
   try {
     const { id } = req.params;
     if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
 
-    const user = await User.findById(id).lean();
+    // Identity documents and the selfie are only shown on the KYC review
+    // screen, where viewing them is audited.
+    const user = await User.findById(id)
+      .select('-meonKyc.aadhaar -meonKyc.pan -meonKyc.lastResponse -meonKyc.redirectUrl -faceUrl')
+      .lean();
     if (!user) return res.status(404).json({ message: 'user not found' });
+    // Tax and bank details have their own endpoint (masked, reveal audited).
+    if (user.hostProfile) { delete user.hostProfile.tax; delete user.hostProfile.payoutDetails; }
 
     const [bookings, listingsOwned, reviews] = await Promise.all([
       Booking.countDocuments({ guestId: id }),
@@ -707,66 +599,6 @@ const grantPremium = async (req, res) => {
 /* LISTINGS (admin views)                                                     */
 /* -------------------------------------------------------------------------- */
 
-const listListings = async (req, res) => {
-  try {
-    const { page, limit, skip, sort, q } = parsePagination(req.query);
-    const filter = {};
-    if (q) filter.$or = [
-      { title:   { $regex: q, $options: 'i' } },
-      { city:    { $regex: q, $options: 'i' } },
-      { address: { $regex: q, $options: 'i' } },
-    ];
-    if (req.query.status) filter.status = req.query.status;
-    if (req.query.hostId && isOid(req.query.hostId)) filter.hostId = req.query.hostId;
-    if (req.query.city) filter.city = req.query.city;
-    if (req.query.state) filter.state = req.query.state;
-    if (req.query.minPrice || req.query.maxPrice) {
-      filter.pricePerNight = {};
-      if (req.query.minPrice) filter.pricePerNight.$gte = Number(req.query.minPrice);
-      if (req.query.maxPrice) filter.pricePerNight.$lte = Number(req.query.maxPrice);
-    }
-
-    const [items, total] = await Promise.all([
-      Listing.find(filter).populate('hostId', 'name email phone').sort(sort).skip(skip).limit(limit).lean(),
-      Listing.countDocuments(filter),
-    ]);
-    return res.status(200).json({ data: items, pagination: buildPaginationMeta(total, page, limit) });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
-const getListingAdmin = async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-
-    const listing = await Listing.findById(id).populate('hostId', 'name email phone').lean();
-    if (!listing) return res.status(404).json({ message: 'listing not found' });
-
-    const [bookingsCount, feedbackStats] = await Promise.all([
-      Booking.countDocuments({ listingId: id }),
-      Feedback.aggregate([
-        { $match: { listing: new mongoose.Types.ObjectId(id) } },
-        { $group: { _id: '$listing', avgRating: { $avg: '$rating' }, total: { $sum: 1 } } },
-      ]),
-    ]);
-
-    return res.status(200).json({
-      data: {
-        listing,
-        stats: {
-          bookings: bookingsCount,
-          avgRating: feedbackStats[0]?.avgRating || 0,
-          totalReviews: feedbackStats[0]?.total || 0,
-        },
-      },
-    });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
 const approveListing = async (req, res) => {
   try {
     const { id } = req.params;
@@ -834,69 +666,35 @@ const activateListing = async (req, res) => {
 /* BOOKINGS (admin views)                                                     */
 /* -------------------------------------------------------------------------- */
 
-const listBookings = async (req, res) => {
-  try {
-    const { page, limit, skip, sort } = parsePagination(req.query);
-    const filter = {};
-    if (req.query.status) filter.status = req.query.status;
-    if (req.query.listingId && isOid(req.query.listingId)) filter.listingId = req.query.listingId;
-    if (req.query.guestId && isOid(req.query.guestId)) filter.guestId = req.query.guestId;
-    if (req.query.from || req.query.to) {
-      filter.createdAt = {};
-      if (req.query.from) filter.createdAt.$gte = new Date(req.query.from);
-      if (req.query.to) filter.createdAt.$lte = new Date(req.query.to);
-    }
-
-    const [items, total] = await Promise.all([
-      Booking.find(filter)
-        .populate('listingId', 'title imageUrls city')
-        .populate('guestId', 'name email phone')
-        .sort(sort).skip(skip).limit(limit).lean(),
-      Booking.countDocuments(filter),
-    ]);
-    return res.status(200).json({ data: items, pagination: buildPaginationMeta(total, page, limit) });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
-const getBookingAdmin = async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    const booking = await Booking.findById(id)
-      .populate('listingId')
-      .populate('guestId', 'name email phone')
-      .lean();
-    if (!booking) return res.status(404).json({ message: 'booking not found' });
-    return res.status(200).json({ data: booking });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
+// GET /admin/bookings/:id is in bookingAdmin.controller.js.
 
 const cancelBookingByAdmin = async (req, res) => {
   try {
     const { id } = req.params;
     if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    const { reason } = req.body || {};
+    const { reason, refundMode } = req.body || {};
 
-    const booking = await Booking.findByIdAndUpdate(
-      id,
-      {
-        $set: {
-          status: 'cancelled_by_admin',
-          cancellationReason: reason || '',
-          cancelledAt: new Date(),
-          cancelledByAdminId: req.adminId,
-        },
-      },
-      { new: true },
-    );
-    if (!booking) return res.status(404).json({ message: 'booking not found' });
+    // Cancels and refunds in one step. Default is a full refund (the platform
+    // cancelled, not the guest); pass refundMode 'policy' or 'none' to differ.
+    let result;
+    try {
+      result = await bookingLifecycle.cancelBooking({
+        bookingId: id,
+        by: 'admin',
+        adminId: req.adminId,
+        reason,
+        refundMode,
+      });
+    } catch (err) {
+      if (err?.statusCode) {
+        return res.status(err.statusCode).json({ code: err.code, message: err.message });
+      }
+      throw err;
+    }
+    const { booking, refundPaise } = result;
 
-    await writeAudit(req, { action: 'booking.cancel', target: { model: 'Booking', id }, payload: { reason } });
-    return res.status(200).json({ message: 'booking cancelled', data: booking });
+    await writeAudit(req, { action: 'booking.cancel', target: { model: 'Booking', id }, payload: { reason, refundMode: refundMode || 'full', refundPaise } });
+    return res.status(200).json({ message: 'booking cancelled', data: booking, refundAmount: refundPaise });
   } catch (err) {
     return res.status(500).json({ message: 'internal_error', details: err?.message });
   }
@@ -906,50 +704,24 @@ const cancelBookingByAdmin = async (req, res) => {
 /* PAYMENTS                                                                   */
 /* -------------------------------------------------------------------------- */
 
-const listPayments = async (req, res) => {
-  try {
-    const { page, limit, skip, sort } = parsePagination(req.query);
-    const filter = {};
-    if (req.query.status) filter.status = req.query.status;
-    if (req.query.userId && isOid(req.query.userId)) filter.userId = req.query.userId;
-    if (req.query.bookingId && isOid(req.query.bookingId)) filter.bookingId = req.query.bookingId;
-    if (req.query.from || req.query.to) {
-      filter.createdAt = {};
-      if (req.query.from) filter.createdAt.$gte = new Date(req.query.from);
-      if (req.query.to) filter.createdAt.$lte = new Date(req.query.to);
-    }
+// GET /admin/payments and /admin/payments/summary are in paymentAdmin.controller.js.
 
-    const [items, total] = await Promise.all([
-      Payment.find(filter).populate('userId', 'name email phone').sort(sort).skip(skip).limit(limit).lean(),
-      Payment.countDocuments(filter),
-    ]);
-    return res.status(200).json({ data: items, pagination: buildPaginationMeta(total, page, limit) });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
-const getPaymentAdmin = async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    const payment = await Payment.findById(id).populate('userId', 'name email phone').lean();
-    if (!payment) return res.status(404).json({ message: 'payment not found' });
-    return res.status(200).json({ data: payment });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
+// GET /admin/payments/:id is in paymentAdmin.controller.js.
 
 const refundPayment = async (req, res) => {
   try {
     const { id } = req.params;
     if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    const { amount, reason } = req.body || {};
+    const { amount, reason, bearer } = req.body || {};
     if (!amount || amount <= 0) return res.status(422).json({ message: 'amount required' });
 
     const payment = await Payment.findById(id);
     if (!payment) return res.status(404).json({ message: 'payment not found' });
+    // For a booking payment the admin decides who pays for the refund: the
+    // host (their earnings drop) or the platform (the host keeps their share).
+    if (payment.bookingId && !['host', 'platform'].includes(bearer)) {
+      return res.status(422).json({ message: 'bearer must be host or platform: who pays for this refund' });
+    }
     if (!payment.razorpayPaymentId) {
       return res.status(422).json({ message: 'payment has no razorpayPaymentId — cannot refund' });
     }
@@ -972,19 +744,40 @@ const refundPayment = async (req, res) => {
       return res.status(502).json({ message: 'razorpay refund failed', details: err?.message });
     }
 
-    payment.refundedAmount = newRefunded;
-    payment.status = newRefunded === payment.amount ? 'refunded' : 'partially_refunded';
-    payment.refunds.push({
+    await bookingLifecycle.recordRefundOnPayment({
+      razorpayPaymentId: payment.razorpayPaymentId,
       refundId: refundResponse.id,
-      amount: Number(amount),
-      reason: reason || '',
-      status: refundResponse.status || 'initiated',
-      processedByAdminId: req.adminId,
+      amountPaise: Number(amount),
+      reason,
+      status: refundResponse.status,
+      adminId: req.adminId,
     });
-    await payment.save();
+    const updated = await Payment.findById(id);
 
-    await writeAudit(req, { action: 'payment.refund', target: { model: 'Payment', id }, payload: { amount, reason, razorpayRefundId: refundResponse.id } });
-    return res.status(200).json({ message: 'refund initiated', data: payment });
+    // Keep the booking in step, so the guest sees the refund, and recompute
+    // the host's share on what the guest still paid.
+    if (updated.bookingId) {
+      await Booking.updateOne(
+        { _id: updated.bookingId },
+        { $set: { refundStatus: refundResponse.status || 'initiated', razorpayRefundId: refundResponse.id } },
+      );
+      await bookingLifecycle.resettleAfterRefund(updated.bookingId, {
+        platformBornePaise: bearer === 'platform' ? Number(amount) : 0,
+      });
+    }
+
+    // A host-plan payment: a full refund ends that plan period, and a credit
+    // note is issued against its invoice.
+    let plan = null;
+    if (updated.meta?.kind === 'subscription' && updated.meta?.subscriptionId) {
+      plan = await hostPlan.applyRefund({
+        subscriptionId: updated.meta.subscriptionId,
+        totalRefundedPaise: updated.refundedAmount || 0,
+      });
+    }
+
+    await writeAudit(req, { action: 'payment.refund', target: { model: 'Payment', id }, payload: { amount, reason, bearer: bearer || null, razorpayRefundId: refundResponse.id, planCancelled: plan?.cancelled || false } });
+    return res.status(200).json({ message: 'refund initiated', data: updated });
   } catch (err) {
     return res.status(500).json({ message: 'internal_error', details: err?.message });
   }
@@ -994,129 +787,15 @@ const refundPayment = async (req, res) => {
 /* FEEDBACKS                                                                  */
 /* -------------------------------------------------------------------------- */
 
-const listFeedbacks = async (req, res) => {
-  try {
-    const { page, limit, skip, sort } = parsePagination(req.query);
-    const filter = {};
-    if (req.query.listingId && isOid(req.query.listingId)) filter.listing = req.query.listingId;
-    if (req.query.userId && isOid(req.query.userId)) filter.user = req.query.userId;
-    if (req.query.minRating) filter.rating = { ...(filter.rating || {}), $gte: Number(req.query.minRating) };
-    if (req.query.maxRating) filter.rating = { ...(filter.rating || {}), $lte: Number(req.query.maxRating) };
-    if (req.query.hasReview === 'true') filter.reviewText = { $exists: true, $nin: ['', null] };
-
-    const [items, total] = await Promise.all([
-      Feedback.find(filter)
-        .populate('listing', 'title')
-        .populate('user', 'name email')
-        .sort(sort).skip(skip).limit(limit).lean(),
-      Feedback.countDocuments(filter),
-    ]);
-    return res.status(200).json({ data: items, pagination: buildPaginationMeta(total, page, limit) });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
-const deleteFeedbackById = async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    const fb = await Feedback.findByIdAndDelete(id);
-    if (!fb) return res.status(404).json({ message: 'feedback not found' });
-    await writeAudit(req, { action: 'feedback.delete', target: { model: 'Feedback', id } });
-    return res.status(200).json({ message: 'deleted', data: fb });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
 /* -------------------------------------------------------------------------- */
 /* KYC                                                                        */
 /* -------------------------------------------------------------------------- */
 
-const listKyc = async (req, res) => {
-  try {
-    const { page, limit, skip, sort, q } = parsePagination(req.query);
-    const filter = {};
-    if (req.query.status) filter['meonKyc.status'] = req.query.status;
-    if (q) filter.$or = [
-      { name: { $regex: q, $options: 'i' } },
-      { email: { $regex: q, $options: 'i' } },
-      { phone: { $regex: q, $options: 'i' } },
-    ];
-
-    const [items, total] = await Promise.all([
-      User.find(filter)
-        .select('name email phone aadhaar face faceMatchPercent meonKyc.status meonKyc.completedAt')
-        .sort(sort).skip(skip).limit(limit).lean(),
-      User.countDocuments(filter),
-    ]);
-    return res.status(200).json({ data: items, pagination: buildPaginationMeta(total, page, limit) });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
-const getKycForUser = async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    const user = await User.findById(id).select('name email phone aadhaar face faceUrl faceMatchPercent meonKyc').lean();
-    if (!user) return res.status(404).json({ message: 'user not found' });
-    return res.status(200).json({ data: user });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
-
-const overrideKyc = async (req, res) => {
-  try {
-    const { id } = req.params;
-    if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    const { status, reason } = req.body || {};
-    if (!['verified', 'failed'].includes(status)) {
-      return res.status(422).json({ message: 'status must be verified or failed' });
-    }
-    const user = await User.findByIdAndUpdate(
-      id,
-      { $set: { 'meonKyc.status': status, 'meonKyc.completedAt': new Date() } },
-      { new: true },
-    ).select('meonKyc');
-    if (!user) return res.status(404).json({ message: 'user not found' });
-
-    await writeAudit(req, { action: 'kyc.override', target: { model: 'User', id }, payload: { status, reason } });
-    return res.status(200).json({ message: 'kyc updated', data: user });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
+// GET /admin/kyc and /admin/kyc/summary are in kycAdmin.controller.js.
 
 /* -------------------------------------------------------------------------- */
 /* AUDIT LOG                                                                  */
 /* -------------------------------------------------------------------------- */
-
-const listAuditLogs = async (req, res) => {
-  try {
-    const { page, limit, skip, sort } = parsePagination(req.query);
-    const filter = {};
-    if (req.query.actorAdminId && isOid(req.query.actorAdminId)) filter.actorAdminId = req.query.actorAdminId;
-    if (req.query.action) filter.action = req.query.action;
-    if (req.query.targetModel) filter['target.model'] = req.query.targetModel;
-    if (req.query.from || req.query.to) {
-      filter.createdAt = {};
-      if (req.query.from) filter.createdAt.$gte = new Date(req.query.from);
-      if (req.query.to) filter.createdAt.$lte = new Date(req.query.to);
-    }
-
-    const [items, total] = await Promise.all([
-      AuditLog.find(filter).populate('actorAdminId', 'email name role').sort(sort).skip(skip).limit(limit).lean(),
-      AuditLog.countDocuments(filter),
-    ]);
-    return res.status(200).json({ data: items, pagination: buildPaginationMeta(total, page, limit) });
-  } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
-  }
-};
 
 /* -------------------------------------------------------------------------- */
 /* DASHBOARD                                                                  */
@@ -1132,7 +811,7 @@ const dashboardOverview = async (req, res) => {
       adminsTotal,
       listingsTotal, listingsActive, listingsPending, listingsRejected,
       bookingsTotal, bookingsPending, bookingsAccepted, bookingsRejected, bookingsToday,
-      revenueAgg, revenueMonthAgg, revenueTodayAgg,
+      revenueAgg, revenueMonthAgg, revenueTodayAgg, subscriptionAgg,
       reviewsAgg,
     ] = await Promise.all([
       User.countDocuments({ status: { $ne: 'deleted' } }),
@@ -1150,8 +829,14 @@ const dashboardOverview = async (req, res) => {
       Payment.aggregate([{ $match: { status: { $in: ['captured', 'partially_refunded'] } } }, { $group: { _id: null, total: { $sum: { $subtract: ['$amount', '$refundedAmount'] } } } }]),
       Payment.aggregate([{ $match: { status: { $in: ['captured', 'partially_refunded'] }, createdAt: { $gte: startOfMonth } } }, { $group: { _id: null, total: { $sum: { $subtract: ['$amount', '$refundedAmount'] } } } }]),
       Payment.aggregate([{ $match: { status: { $in: ['captured', 'partially_refunded'] }, createdAt: { $gte: startOfDay } } }, { $group: { _id: null, total: { $sum: { $subtract: ['$amount', '$refundedAmount'] } } } }]),
+      Payment.aggregate([{ $match: { status: { $in: ['captured', 'partially_refunded'] }, 'meta.kind': 'subscription' } }, { $group: { _id: null, total: { $sum: { $subtract: ['$amount', '$refundedAmount'] } } } }]),
       Feedback.aggregate([{ $group: { _id: null, total: { $sum: 1 }, avg: { $avg: '$rating' } } }]),
     ]);
+
+    // Payments are stored in paise; the dashboard reports rupees.
+    const rupees = (agg) => Math.round(agg[0]?.total || 0) / 100;
+    const totalInr = rupees(revenueAgg);
+    const subscriptionsInr = rupees(subscriptionAgg);
 
     return res.status(200).json({
       data: {
@@ -1160,9 +845,13 @@ const dashboardOverview = async (req, res) => {
         listings: { total: listingsTotal, active: listingsActive, pendingReview: listingsPending, rejected: listingsRejected },
         bookings: { total: bookingsTotal, pending: bookingsPending, accepted: bookingsAccepted, rejected: bookingsRejected, today: bookingsToday },
         revenue:  {
-          totalInr: revenueAgg[0]?.total || 0,
-          monthInr: revenueMonthAgg[0]?.total || 0,
-          todayInr: revenueTodayAgg[0]?.total || 0,
+          // Money collected, net of refunds: guest booking payments (most of
+          // which is owed on to hosts) plus host plan payments.
+          totalInr,
+          monthInr: rupees(revenueMonthAgg),
+          todayInr: rupees(revenueTodayAgg),
+          subscriptionsInr,
+          bookingsInr: Math.round((totalInr - subscriptionsInr) * 100) / 100,
         },
         reviews:  { total: reviewsAgg[0]?.total || 0, avgRating: reviewsAgg[0]?.avg || 0 },
       },
@@ -1175,22 +864,19 @@ const dashboardOverview = async (req, res) => {
 export {
   // auth & self
   adminLogin, adminLogout, getMe, updateMe,
-  // admins
-  listAdmins, createAdmin, updateAdmin, deleteAdmin,
+  // admins: see adminManage.controller.js
   // users
-  getAllUsers, getUserById, updateUser, suspendUser, activateUser, deleteUser,
+  getUserById, updateUser, suspendUser, activateUser, deleteUser,
   upgradeToHost, downgradeFromHost, getUserBookings, createHost, updateHost,
   grantPremium, getUserSubscription,
   // listings
-  listListings, getListingAdmin, approveListing, rejectListing, pauseListing, activateListing,
+  approveListing, rejectListing, pauseListing, activateListing,
   // bookings
-  listBookings, getBookingAdmin, cancelBookingByAdmin,
+  cancelBookingByAdmin,
   // payments
-  listPayments, getPaymentAdmin, refundPayment,
+  refundPayment,
   // feedbacks
-  listFeedbacks, deleteFeedbackById,
   // kyc
-  listKyc, getKycForUser, overrideKyc,
   // audit + dashboard
-  listAuditLogs, dashboardOverview,
+  dashboardOverview,
 };

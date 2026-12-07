@@ -1,4 +1,7 @@
-import { presignPut } from '../config/s3Client.js';
+import mongoose from 'mongoose';
+import { presignPut, presignGet } from '../config/s3Client.js';
+import Listing from '../models/listing.model.js';
+import { writeAudit } from '../utils/auditLogger.js';
 import asyncHandler from '../middlewares/asyncHandler.js';
 
 const slug = (s = '') => String(s).toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
@@ -46,4 +49,38 @@ const presignAvatar = asyncHandler(async(req, res) => {
   return res.status(200).json({ ok: true, upload });
 });
 
-export { presignListingImages, presignAvatar };
+/**
+ * POST /uploads/me/property-proof — presigned PUT for a property document
+ * (ownership papers or the owner's NOC). Stored under host-docs/, which is
+ * not public: admins open it through a short-lived link.
+ */
+const PROOF_TYPES = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png' };
+
+const presignPropertyProof = asyncHandler(async(req, res) => {
+  const contentType = req.body?.contentType || 'application/pdf';
+  const ext = PROOF_TYPES[contentType];
+  if (!ext) {
+    return res.status(400).json({ ok: false, message: 'unsupported_document_type' });
+  }
+  const upload = await presignPut({
+    key: `host-docs/${req.userId}/property-proof_${Date.now()}.${ext}`,
+    contentType,
+  });
+  // Only the key is returned for saving on the listing; there is no public URL.
+  return res.status(200).json({ ok: true, upload: { key: upload.key, url: upload.url } });
+});
+
+/** GET /admin/listings/:id/property-proof — a 5-minute link to view it. Audited. */
+const presignPropertyProofView = asyncHandler(async(req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ message: 'invalid id' });
+  const listing = await Listing.findById(id).select('propertyProofKey').lean();
+  if (!listing) return res.status(404).json({ message: 'listing not found' });
+  if (!listing.propertyProofKey) return res.status(404).json({ message: 'no property proof uploaded' });
+
+  const url = await presignGet({ key: listing.propertyProofKey, expiresIn: 5 * 60 });
+  await writeAudit(req, { action: 'listing.view_property_proof', target: { model: 'Listing', id } });
+  return res.status(200).json({ data: { url, expiresInSeconds: 300 } });
+});
+
+export { presignListingImages, presignAvatar, presignPropertyProof, presignPropertyProofView };

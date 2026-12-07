@@ -8,6 +8,9 @@ const SuggestionSchema = new mongoose.Schema({
   },
   imageUrl: { type: String, trim: true },
   isActive: { type: Boolean, default: true },
+  // Position in the app's "Suggested destinations" strip, lowest first.
+  // Older records have none and keep their newest-first order ahead of numbered ones.
+  order: { type: Number },
   meta: {
     type: Map,
     of: String,

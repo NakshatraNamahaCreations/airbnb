@@ -12,6 +12,9 @@
  */
 import Booking from '../models/booking.model.js';
 import Subscription from '../models/subscription.model.js';
+import HostEarning from '../models/hostEarning.model.js';
+import earnings from './earnings.service.js';
+import settingsService from './settings.service.js';
 import { apiLogger } from '../utils/logger.js';
 
 const DEFAULT_INTERVAL_MIN = 5;
@@ -33,12 +36,54 @@ const sweepSubscriptions = async () => {
 };
 
 /**
+ * Stays whose check-out day has passed become 'completed'. (Money is not
+ * affected: the host's earning line was set when the booking was confirmed.)
+ */
+const completeStays = async () => {
+  const startOfTodayUtc = new Date();
+  startOfTodayUtc.setUTCHours(0, 0, 0, 0);
+  const result = await Booking.updateMany(
+    { status: { $in: ['confirmed', 'accepted'] }, checkOutDate: { $lt: startOfTodayUtc } },
+    { $set: { status: 'completed', completedAt: new Date() } },
+  );
+  return result.modifiedCount || 0;
+};
+
+/**
+ * Create the host earning line for any paid booking that is missing one
+ * (if recording it failed when the booking was confirmed).
+ */
+const repairEarnings = async () => {
+  const recent = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+  const candidates = await Booking.find({
+    status: { $in: ['confirmed', 'completed'] },
+    'pricing.hostPayoutPaise': { $exists: true },
+    confirmedAt: { $gte: recent },
+  }).select('_id hostId listingId checkInDate pricing').lean();
+  if (candidates.length === 0) return 0;
+
+  const have = new Set(
+    (await HostEarning.find({ bookingId: { $in: candidates.map((b) => b._id) }, kind: 'booking' })
+      .select('bookingId').lean()).map((l) => String(l.bookingId)),
+  );
+  const settings = await settingsService.get();
+  let created = 0;
+  for (const b of candidates) {
+    if (have.has(String(b._id))) continue;
+    if (await earnings.recordBookingEarning(b, settings)) created += 1;
+  }
+  return created;
+};
+
+/**
  * Run one sweep. Returns counts. Catches per-collection errors so a
  * failure in one sweep doesn't skip the other.
  */
 const runOnce = async () => {
   let bookings = 0;
   let subscriptions = 0;
+  let completed = 0;
+  let repaired = 0;
 
   try { bookings = await sweepBookings(); }
   catch (err) { apiLogger.error('expiryJob: bookings sweep failed', { err: err.message }); }
@@ -46,10 +91,16 @@ const runOnce = async () => {
   try { subscriptions = await sweepSubscriptions(); }
   catch (err) { apiLogger.error('expiryJob: subscriptions sweep failed', { err: err.message }); }
 
-  if (bookings || subscriptions) {
-    apiLogger.info('expiryJob swept', { bookings, subscriptions });
+  try { completed = await completeStays(); }
+  catch (err) { apiLogger.error('expiryJob: completing stays failed', { err: err.message }); }
+
+  try { repaired = await repairEarnings(); }
+  catch (err) { apiLogger.error('expiryJob: repairing earnings failed', { err: err.message }); }
+
+  if (bookings || subscriptions || completed || repaired) {
+    apiLogger.info('expiryJob swept', { bookings, subscriptions, completed, repaired });
   }
-  return { bookings, subscriptions };
+  return { bookings, subscriptions, completed, repaired };
 };
 
 let _timer = null;
