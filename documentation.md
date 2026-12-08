@@ -15,7 +15,7 @@ A short-stay / Airbnb-style booking platform backend. This document captures the
 | Database | MongoDB via Mongoose 8 |
 | Auth | JWT (`jsonwebtoken`) + bcrypt for admin password hashing |
 | File Storage | AWS S3 (presigned PUT URLs via `@aws-sdk/s3-request-presigner`) |
-| Payments | Razorpay SDK (wired in `services/payment.service.js`) |
+| Payments | Razorpay SDK (wired in `services/razorpay.service.js`) |
 | SMS / OTP | Custom util `utils/sendOtpSms.js` |
 | KYC | Meon (Aadhaar + PAN) + IPV (face-match) |
 | Logging | Winston + Morgan |
@@ -316,14 +316,8 @@ All paths under `/api/v1`. Auth column:
 
 A host's listing (`POST /listings/me`, `PATCH /listings/me/:id`) may only use photos from the host's own upload folder or photos already on that listing, at most 30 (else 422).
 
-### 5.12 Payments — [routes/payment.routes.js](routes/payment.routes.js)
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| POST | `/payments` | user | Create payment (legacy) |
-| GET | `/payments` | user | List own payments |
-| GET | `/payments/:id` | user | Detail |
-| PUT | `/payments/:id` | user | Update |
-| DELETE | `/payments/:id` | user | Delete |
+### 5.12 Payments
+There are no `/payments` endpoints: payments are created by booking and plan orders (5.4, 5.12a) and confirmed by verify or the webhook (5.12b). The old unmounted `/payments` routes were removed.
 
 ### 5.12a Subscriptions — [routes/subscription.routes.js](routes/subscription.routes.js)
 | Method | Path | Auth | Purpose |
@@ -446,8 +440,6 @@ See [backend_data.md](backend_data.md) for full request/response detail. Summary
 
 ## 6. Services & Utilities
 
-- [services/booking.service.js](services/booking.service.js) — availability checks (`checkAvailability`), booking window management (`createBookingWindow`, `deleteBookingWindow`), `updateBooking`.
-- [services/payment.service.js](services/payment.service.js) — Razorpay integration + `createPayment(userId, amount, session)` used inside `createBooking` transaction.
 - [utils/createToken.js](utils/createToken.js) — `generateToken(userId, userRoles, email)`, `generateAdminToken(res, adminId, email)`.
 - [utils/error.js](utils/error.js) — `AuthError`, `NotFoundError`, `ValidationError`, `ConflictError`.
 - [utils/logger.js](utils/logger.js) — winston `apiLogger` with daily rotate.
@@ -594,7 +586,6 @@ db.payments.aggregate([{ $match: { razorpayPaymentId: { $type: "string" } } }, {
 These are non-blocking but worth tracking:
 
 - **Booking accept/reject admin routes** — controllers `acceptBooking` / `rejectBooking` exist but are not currently wired to admin routes. Admin can cancel via `/admin/bookings/:id/cancel`. If we want admin accept/reject, expose them.
-- **Razorpay refund hook** — the refund endpoint records the refund on our `Payment` doc but does **not** call Razorpay's refund API. Wire `services/payment.service.js` to call `razorpay.payments.refund(...)`.
 - **Dashboard trends endpoint** (`GET /admin/dashboard/trends`) — not implemented yet; only overview counts are shipped.
 - **Feedback hide flag** — `Feedback.isHidden` is not on the schema. If soft-moderation is needed, add it; right now admin can only hard-delete a feedback.
 - **Existing listings migration** — `Listing.hostId` was previously a ref to `Admin`. Any pre-existing documents with admin IDs in `hostId` will fail to populate as User. Migrate or wipe before going live.
