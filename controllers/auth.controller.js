@@ -1,4 +1,5 @@
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import OtpSession from '../models/otpSession.model.js';
 import User from '../models/user.model.js';
@@ -6,20 +7,30 @@ import { generateToken } from '../utils/createToken.js';
 import { sendOtpSms } from '../utils/sendOtpSms.js';
 import { LANGUAGES } from '../constants/enums.js';
 import { releaseIfDeleted, findEmailOwner } from '../services/userStatus.service.js';
+import { normalizeIndianMobile, phoneDigits } from '../utils/phone.js';
+import { reviewOtpFor } from '../utils/reviewLogins.js';
 
-const OTP_LEN = 6;
-const OTP_TTL_MIN = 10;       // dev TTL
+const OTP_TTL_MIN = 10;
 const MAX_ATTEMPTS = 5;
 
-// Fixed-OTP test accounts for app-store review (Google Play / App Store).
-// These phones bypass real SMS and always use the mapped OTP. They behave like
-// any other user once verified. Keep this list tiny and review-only.
-const REVIEW_OTPS = {
-  '1234567890': '123456',
+// 6 digits from a cryptographic source.
+const generateOtp = () => String(crypto.randomInt(100000, 1000000));
+const minutesFromNow = (m) => new Date(Date.now() + m * 60 * 1000);
+
+/**
+ * The phone in the one form used for sessions and accounts: 10 digits.
+ * Store-review numbers (see utils/reviewLogins.js) are kept as typed digits,
+ * since they are not real mobile numbers. Null when it isn't usable.
+ * Start, verify and register all use this, so they find the same session.
+ */
+const canonicalPhone = (raw) => {
+  const digits = phoneDigits(raw);
+  if (reviewOtpFor(digits)) return digits;
+  return normalizeIndianMobile(raw);
 };
 
-const generateOtp = () => String(Math.floor(10 ** (OTP_LEN - 1) + Math.random() * 9 * 10 ** (OTP_LEN - 1)));
-const minutesFromNow = (m) => new Date(Date.now() + m * 60 * 1000);
+const invalidPhone = (res) =>
+  res.status(422).json({ ok: false, code: 'invalid_phone', message: 'Enter a valid 10-digit Indian mobile number' });
 
 /**
  * The account that owns this phone for login purposes. Deleted accounts never
@@ -38,40 +49,24 @@ const findLoginAccount = async (phone) => {
 const suspendedResponse = (res) =>
   res.status(403).json({ ok: false, code: 'user_suspended', message: 'user_suspended' });
 
-const normalizePhone = (phone) => phone?.replace(/\s+/g, '') || '';
-const normalizeIndianMobile = (raw) => {
-  const digits = String(raw || '').replace(/\D/g, ''); // drop spaces/+ etc.
-  let n = digits;
-  if (n.startsWith('91') && n.length === 12) n = n.slice(2); // strip country code
-  if (n.startsWith('0') && n.length === 11) n = n.slice(1); // strip trunk 0
-  if (!/^[6-9]\d{9}$/.test(n)) return null; // invalid
-  return n; // store as 10-digit local
-  // or return `+91${n}` to store in E.164
-};
-
-
-
-
-
-
-
 const startOtp = async(req, res) => {
   try {
-    const { phone } = req.body;
-    if (!phone) {
+    if (!req.body?.phone) {
       return res.status(422).json({ message: 'phone required' });
     }
-    const normalizedPhone = normalizeIndianMobile(phone);
+    const phone = canonicalPhone(req.body.phone);
+    if (!phone) return invalidPhone(res);
 
-    // Expire any previous pending sessions for this phone (optional safety)
+    // Expire any previous pending sessions for this phone.
     await OtpSession.updateMany(
       { phone, status: 'pending' },
       { $set: { status: 'expired' } },
     );
 
-    // Review/test accounts get a fixed OTP and skip the SMS gateway entirely.
-    const isReviewPhone = Object.prototype.hasOwnProperty.call(REVIEW_OTPS, phone);
-    const otp = isReviewPhone ? REVIEW_OTPS[phone] : generateOtp();
+    // Store-review accounts get a fixed OTP and skip the SMS gateway entirely.
+    const reviewOtp = reviewOtpFor(phone);
+    const isReviewPhone = Boolean(reviewOtp);
+    const otp = reviewOtp || generateOtp();
     const otpHash = await bcrypt.hash(otp, 10);
     const sessionId = uuidv4();
 
@@ -126,41 +121,49 @@ const startOtp = async(req, res) => {
 const verifyOtp = async(req, res) => {
   try {
     const { sessionId, otp } = req.body || {};
-    const phone = normalizePhone(req.body?.phone);
-    if (!sessionId || !phone || !otp) {
+    if (!sessionId || !req.body?.phone || !otp) {
       return res.status(400).json({ ok: false, message: 'sessionId, phone, otp required' });
     }
+    const phone = canonicalPhone(req.body.phone);
+    if (!phone) return invalidPhone(res);
 
-    const sess = await OtpSession.findOne({ sessionId, phone }).lean();
-   
-    if (!sess) return res.status(400).json({ ok: false, message: 'invalid_session' });
+    // Claim one attempt before checking the code. Counting first, in one
+    // atomic step, means parallel guesses can't share a single attempt.
+    const sess = await OtpSession.findOneAndUpdate(
+      { sessionId, phone, status: 'pending', attempts: { $lt: MAX_ATTEMPTS } },
+      { $inc: { attempts: 1 } },
+      { new: true },
+    ).lean();
 
-    if (sess.status !== 'pending') {
-      return res.status(400).json({ ok: false, message: `session_not_pending:${sess.status}` });
+    if (!sess) {
+      const current = await OtpSession.findOne({ sessionId, phone }).lean();
+      if (!current) return res.status(400).json({ ok: false, message: 'invalid_session' });
+      if (current.status !== 'pending') {
+        return res.status(400).json({ ok: false, message: `session_not_pending:${current.status}` });
+      }
+      // Out of attempts.
+      await OtpSession.updateOne({ _id: current._id, status: 'pending' }, { $set: { status: 'expired' } });
+      return res.status(429).json({ ok: false, message: 'too_many_attempts' });
     }
 
     if (new Date() > new Date(sess.expiresAt)) {
-      // mark expired (best-effort)
       await OtpSession.updateOne({ _id: sess._id }, { $set: { status: 'expired' } });
       return res.status(400).json({ ok: false, message: 'otp_expired' });
     }
 
-    if (sess.attempts >= MAX_ATTEMPTS) {
-      await OtpSession.updateOne({ _id: sess._id }, { $set: { status: 'expired' } });
-      return res.status(429).json({ ok: false, message: 'too_many_attempts' });
-    }
-
     const ok = await bcrypt.compare(String(otp), sess.otpHash);
     if (!ok) {
-      await OtpSession.updateOne({ _id: sess._id }, { $inc: { attempts: 1 } });
-      return res.status(400).json({ ok: false, message: 'otp_incorrect', attemptsLeft: Math.max(0, MAX_ATTEMPTS - (sess.attempts + 1)) });
+      return res.status(400).json({ ok: false, message: 'otp_incorrect', attemptsLeft: Math.max(0, MAX_ATTEMPTS - sess.attempts) });
     }
 
-    // success: mark verified
-    await OtpSession.updateOne(
-      { _id: sess._id },
+    // Success: only one request can move the session to verified.
+    const marked = await OtpSession.updateOne(
+      { _id: sess._id, status: 'pending' },
       { $set: { status: 'verified', verifiedAt: new Date() } },
     );
+    if (!marked.modifiedCount) {
+      return res.status(400).json({ ok: false, message: 'session_not_pending:verified' });
+    }
 
     const existing = await findLoginAccount(phone);
 
@@ -219,10 +222,11 @@ const registerUser = async(req, res) => {
     const { sessionId, name, dateOfBirth, email } = req.body || {};
     // Optional; anything unsupported falls back to English.
     const language = LANGUAGES.includes(req.body?.language) ? req.body.language : 'en';
-    const phone = normalizePhone(req.body?.phone);
-    if (!sessionId || !phone || !name || !dateOfBirth || !email) {
+    if (!sessionId || !req.body?.phone || !name || !dateOfBirth || !email) {
       return res.status(422).json({ message: 'sessionId, phone, name, dateOfBirth, email required' });
     }
+    const phone = canonicalPhone(req.body.phone);
+    if (!phone) return invalidPhone(res);
 
     const sess = await OtpSession.findOne({ sessionId, phone }).lean();
     if (!sess) return res.status(400).json({ ok: false, message: 'invalid_session' });

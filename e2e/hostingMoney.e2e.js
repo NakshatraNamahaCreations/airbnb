@@ -1799,6 +1799,53 @@ test('OTP: one number gets at most 5 SMS per 15 minutes, whatever way it is writ
   assert.equal(smsSent.length - before, 5);
 });
 
+test('OTP: 10 parallel wrong guesses get at most 5 checks, and then even the right code is refused', async () => {
+  const phone = '9876502345';
+  let r = await callFrom('192.0.2.50', 'POST', '/auth/otp', { phone });
+  assert.equal(r.status, 200);
+  const { sessionId } = r.body.data;
+  const realOtp = smsSent.at(-1).otp;
+  assert.match(realOtp, /^\d{6}$/);
+  const wrong = realOtp === '000000' ? '111111' : '000000';
+
+  const results = await Promise.all(Array.from({ length: 10 }, () =>
+    callFrom('192.0.2.50', 'POST', '/auth/otp/verify', { sessionId, phone, otp: wrong })));
+  const checked = results.filter((x) => x.body?.message === 'otp_incorrect').length;
+  assert.ok(checked <= 5, `${checked} guesses were checked`);
+  assert.ok(results.every((x) => x.body?.message === 'otp_incorrect' || x.status === 429 || String(x.body?.message).startsWith('session_not_pending')));
+
+  r = await callFrom('192.0.2.50', 'POST', '/auth/otp/verify', { sessionId, phone, otp: realOtp });
+  assert.notEqual(r.status, 200, 'the session is spent');
+});
+
+test('OTP: any written form of a number reaches the same session and account; bad numbers are refused without SMS', async () => {
+  const sent = smsSent.length;
+  let r = await callFrom('192.0.2.60', 'POST', '/auth/otp', { phone: '12345' });
+  assert.equal(r.status, 422);
+  assert.equal(r.body.code, 'invalid_phone');
+  assert.equal(smsSent.length, sent, 'no SMS for a bad number');
+
+  r = await callFrom('192.0.2.60', 'POST', '/auth/otp', { phone: '+91 98765 03456' });
+  assert.equal(r.status, 200);
+  assert.equal(smsSent.at(-1).mobile, '9876503456', 'SMS goes to the normalised number');
+  const { sessionId } = r.body.data;
+  r = await callFrom('192.0.2.60', 'POST', '/auth/otp/verify', { sessionId, phone: '09876503456', otp: smsSent.at(-1).otp });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.data.isNew, true);
+  r = await callFrom('192.0.2.60', 'POST', '/auth/register', { sessionId, phone: '919876503456', name: 'Form Test', dateOfBirth: '1990-01-01', email: 'form-test@e2e.test' });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.equal(r.body.data.user.phone, '9876503456', 'stored as 10 digits');
+});
+
+test('OTP: the store-review number signs in with its fixed code and sends no SMS', async () => {
+  const sent = smsSent.length;
+  let r = await callFrom('192.0.2.70', 'POST', '/auth/otp', { phone: '1234567890' });
+  assert.equal(r.status, 200);
+  assert.equal(smsSent.length, sent);
+  r = await callFrom('192.0.2.70', 'POST', '/auth/otp/verify', { sessionId: r.body.data.sessionId, phone: '1234567890', otp: '123456' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+});
+
 test('security headers on; local development origins refused unless NODE_ENV is development', async () => {
   let r = await callFrom('192.0.2.200', 'GET', '/subscriptions/plan');
   assert.equal(r.headers.get('x-content-type-options'), 'nosniff');

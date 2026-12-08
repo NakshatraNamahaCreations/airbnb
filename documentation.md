@@ -165,8 +165,10 @@ Written automatically by [utils/auditLogger.js](utils/auditLogger.js) `writeAudi
 ## 4. Authentication & Authorization
 
 ### 4.1 End-User Auth (phone OTP)
-1. `POST /auth/otp` — start OTP. Server normalises Indian mobile, expires prior pending sessions, hashes a 6-digit OTP, stores an `OtpSession`, sends SMS. Returns `{ sessionId, expiresInMinutes }`.
-2. `POST /auth/otp/verify` — caller passes `{ sessionId, phone, otp }`. Server marks the session `verified` and either:
+Every step normalises the phone to 10 digits ([utils/phone.js](utils/phone.js)): `+91 98765 43210`, `919876543210`, `09876543210` and `9876543210` are the same number. Anything else gets `422 { code: 'invalid_phone' }` and no SMS. Store-review numbers come from `REVIEW_LOGINS` ([utils/reviewLogins.js](utils/reviewLogins.js)); they skip SMS and accept their fixed code.
+
+1. `POST /auth/otp` — start OTP. Expires prior pending sessions for the number, hashes a random 6-digit OTP (`crypto.randomInt`), stores an `OtpSession`, sends SMS to the normalised number. Returns `{ sessionId, expiresInMinutes }`.
+2. `POST /auth/otp/verify` — caller passes `{ sessionId, phone, otp }`. Each call uses up one of 5 attempts before the code is checked (atomically, so parallel guesses can't share an attempt); then `otp_incorrect` with `attemptsLeft`, and `429 too_many_attempts` once they run out. On success the server marks the session `verified` and either:
    - returns `{ data: { token, isNew: false, user } }` if a `User` exists for the phone, or
    - returns `{ data: { isNew: true, required: ['name','dateOfBirth','email'], phone } }` (no token yet).
 3. `POST /auth/register` — for new users; submits the required fields with the verified `sessionId`, plus optional `language` (unsupported values become `'en'`). Server creates the `User`, consumes the session, and returns `{ data: { token, isNew: true, user } }`.
@@ -510,6 +512,8 @@ BULK_SMS_API_ID / BULK_SMS_API_PASSWORD   # OTP SMS gateway
 TRUST_PROXY=1                   # proxies in front (nginx = 1, none = 0). nginx must set
                                 # proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 RATE_LIMIT_MULTIPLIER=1         # scales every rate limit; leave at 1 on live
+REVIEW_LOGINS=<10 digits>:<6 digits>[,...]   # store-review sign-in without SMS; empty = off;
+                                # unset = the pair the store listings already use
 ```
 At startup the server logs a warning (never the value) for each of these that is missing or looks wrong ([utils/configCheck.js](utils/configCheck.js)).
 

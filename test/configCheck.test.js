@@ -12,6 +12,7 @@ const good = {
   RAZORPAY_WEBHOOK_SECRET: 'w'.repeat(32),
   RAZORPAY_KEY_ID: 'rzp_live_value',
   RAZORPAY_KEY_SECRET: 'rzp-secret-value',
+  REVIEW_LOGINS: '',
 };
 const run = (env) => checkConfig(env, () => {});
 

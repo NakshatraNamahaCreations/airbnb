@@ -34,5 +34,9 @@ export const checkConfig = (env = process.env, log = (msg) => console.warn(`тЪая
 
   if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) warn('RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET are not set: payments fail.');
 
+  if (env.REVIEW_LOGINS === undefined) {
+    warn('REVIEW_LOGINS is not set: the store-review sign-in uses the number and code written in the code. Set REVIEW_LOGINS (or set it empty to turn review sign-in off).');
+  }
+
   return warnings;
 };
