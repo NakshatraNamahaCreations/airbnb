@@ -241,13 +241,9 @@ export const initiateKycForFaceToken = async (req, res) => {
       data: initiateRes.data,
     });
   } catch (error) {
-    console.error(
-      "initiateKycForFaceToken error:",
-      error?.response?.data || error?.message || error
-    );
+    console.error("initiateKycForFaceToken error:", error?.message);
     return res.status(400).json({
       message: "Failed to initiate IPV",
-      error: error?.response?.data || error?.message,
     });
   }
 };
@@ -297,7 +293,6 @@ export const webhookapi = async (req, res) => {
     if (!exportToken) {
       return res.status(400).json({
         message: "Failed to get export token",
-        raw: exportTokenRes?.data,
       });
     }
 
@@ -336,15 +331,16 @@ export const webhookapi = async (req, res) => {
       return res.status(422).json({ code: "face_mismatch", message: "face_mismatch", matchPercent });
     }
 
+    // This is a browser redirect: never echo the provider's export (photos,
+    // match data). The app only looks at the status code.
     return res.status(200).json({
       message: "Export success",
-      data: exportRes.data,
+      data: { status: "verified", matchPercent },
     });
   } catch (error) {
-    console.error("webhook error:", error?.response?.data || error);
+    console.error("webhook error:", error?.message);
     return res.status(400).json({
       message: "Failed to export captured data",
-      error: error?.response?.data || error?.message,
     });
   }
 };
@@ -386,7 +382,6 @@ export const exportCapturedData = async (req, res) => {
     if (!exportToken) {
       return res.status(400).json({
         message: "Failed to get export token",
-        raw: exportTokenRes?.data,
       });
     }
 
@@ -414,13 +409,9 @@ export const exportCapturedData = async (req, res) => {
       data: exportRes.data,
     });
   } catch (error) {
-    console.error(
-      "exportCapturedData error:",
-      error?.response?.data || error?.message || error
-    );
+    console.error("exportCapturedData error:", error?.message);
     return res.status(400).json({
       message: "Failed to export captured data",
-      error: error?.response?.data || error?.message,
     });
   }
 };

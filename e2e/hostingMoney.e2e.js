@@ -490,6 +490,11 @@ test('invoices: owners get a short-lived link to a printable page; others get no
   const html = await page.text();
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-type'), /text\/html/);
+  // The invoice's own policy wins over helmet's, so its Print button
+  // (an inline onclick) still works; helmet's other headers still apply.
+  assert.equal(page.headers.get('content-security-policy'), "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:");
+  assert.ok(html.includes('onclick="window.print()"'));
+  assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
   assert.ok(html.includes(booking.invoices.stay));
   assert.ok(html.includes('Stay Finder Pvt Ltd'));
 

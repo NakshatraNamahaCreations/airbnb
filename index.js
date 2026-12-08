@@ -59,10 +59,13 @@ app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 
 app.use(compression());
 // Request log without query-string secrets: invoice links carry a signed
-// token in ?t=, and some callbacks carry client tokens.
-morgan.token("safe-url", (req) =>
-  String(req.originalUrl || req.url).replace(/([?&](?:t|token|client_token|state|otp)=)[^&]*/gi, "$1[hidden]"),
-);
+// token in ?t=, and the KYC / face callbacks carry session values (where
+// `state` is one; elsewhere `state` is just a search filter).
+morgan.token("safe-url", (req) => {
+  const url = String(req.originalUrl || req.url);
+  const secrets = /\/(identity|ipv)-verifications\//.test(url) ? "t|token|client_token|state|otp" : "t|token|client_token|otp";
+  return url.replace(new RegExp(`([?&](?:${secrets})=)[^&]*`, "gi"), "$1[hidden]");
+});
 app.use(morgan(":method :safe-url :status :response-time ms - :res[content-length]"));
 app.use(cookieParser());
 

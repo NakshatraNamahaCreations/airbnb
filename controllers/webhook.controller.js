@@ -35,7 +35,7 @@ const razorpayWebhook = async (req, res) => {
     return res.status(500).json({ ok: false });
   }
   if (!ok) {
-    apiLogger.warn('razorpay webhook signature mismatch', { signature });
+    apiLogger.warn('razorpay webhook signature mismatch', { hasSignature: Boolean(signature) });
     return res.status(400).json({ ok: false, message: 'invalid signature' });
   }
 
