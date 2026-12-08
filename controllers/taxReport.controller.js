@@ -10,6 +10,7 @@ import settingsService from '../services/settings.service.js';
 import taxReports from '../services/taxReports.service.js';
 import fieldCrypto from '../utils/fieldCrypto.js';
 import { writeAuditOrFail } from '../utils/auditLogger.js';
+import { serverError } from '../utils/serverError.js';
 
 const TYPES = ['gst', 'tcs', 'tds'];
 
@@ -66,7 +67,7 @@ const downloadReport = async (req, res) => {
     res.setHeader('Content-Disposition', `attachment; filename="${type}-${req.query.month}.csv"`);
     return res.status(200).send(taxReports.toCsv(report));
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 

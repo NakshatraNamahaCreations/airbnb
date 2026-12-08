@@ -8,6 +8,8 @@ import morgan from "morgan";
 import compression from "compression";
 import helmet from "helmet";
 import { checkConfig } from "./utils/configCheck.js";
+import { serverError } from "./utils/serverError.js";
+import { CustomError } from "./utils/error.js";
 
 import authRoutes from "./routes/auth.routes.js";
 import userRoutes from "./routes/user.routes.js";
@@ -56,7 +58,12 @@ app.set("trust proxy", Number.isInteger(trustProxy) && trustProxy >= 0 ? trustPr
 app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 
 app.use(compression());
-app.use(morgan("dev"));
+// Request log without query-string secrets: invoice links carry a signed
+// token in ?t=, and some callbacks carry client tokens.
+morgan.token("safe-url", (req) =>
+  String(req.originalUrl || req.url).replace(/([?&](?:t|token|client_token|state|otp)=)[^&]*/gi, "$1[hidden]"),
+);
+app.use(morgan(":method :safe-url :status :response-time ms - :res[content-length]"));
 app.use(cookieParser());
 
 // IMPORTANT: webhook route is mounted BEFORE express.json() so the raw body
@@ -135,27 +142,43 @@ app.get("/health", (req, res) => {
 });
 
 // GLOBAL ERROR HANDLER
+// Errors we raise on purpose (CustomError and friends, or anything with a
+// numeric statusCode) keep their message. Anything else is unexpected: it is
+// logged in full and the client only hears "internal_error".
 app.use((err, req, res, next) => {
-  console.log(`inside global err() -> err: ${JSON.stringify(err)}`);
-  console.log("err msg: ", err.message);
+  if (res.headersSent) return next(err);
 
-  if (req.timedout) {
-    apiLogger.info("Request timed out");
-    err.message = "Request timed out ***";
+  // Mongoose: a document failed its schema → say which fields.
+  if (err?.name === "ValidationError" && err.errors && !(err instanceof CustomError)) {
+    return res.status(422).json({
+      code: "validation_failed",
+      message: Object.values(err.errors).map((e) => e.message).join("; "),
+    });
+  }
+  if (err?.name === "CastError") {
+    return res.status(400).json({ code: "invalid_id", message: `invalid ${err.path || "id"}` });
+  }
+  if (err?.code === 11000) {
+    return res.status(409).json({ code: "duplicate", message: "already exists" });
+  }
+  // Body that isn't JSON, or too large (from express.json).
+  if (err?.type === "entity.parse.failed") {
+    return res.status(400).json({ code: "invalid_json", message: "Request body is not valid JSON" });
+  }
+  if (err?.type === "entity.too.large") {
+    return res.status(413).json({ code: "too_large", message: "Request body is too large" });
+  }
+  if (err?.message === "Not allowed by CORS") {
+    return res.status(403).json({ code: "cors_refused", message: "Origin not allowed" });
   }
 
-  if (!err) {
-    err = new Error("Internal server error");
-    err.statusCode = 500;
+  const status = Number.isInteger(err?.statusCode) ? err.statusCode
+    : Number.isInteger(err?.status) ? err.status
+      : 500;
+  if (status >= 500 && !(err instanceof CustomError) && !Number.isInteger(err?.statusCode)) {
+    return serverError(req, res, err);
   }
-
-  err.statusCode = err.statusCode || 500;
-
-  res.status(err.statusCode).json({
-    code: err.code,
-    message: err.message,
-    stack: process.env.NODE_ENV === "development" ? err.stack : undefined,
-  });
+  return res.status(status).json({ code: err?.code, message: err?.message });
 });
 
 app.listen(PORT, () => {

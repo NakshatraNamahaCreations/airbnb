@@ -12,6 +12,7 @@ import kycReview from '../services/kycReview.service.js';
 import hostTaxProfile from '../services/hostTaxProfile.service.js';
 import { writeAudit, writeAuditOrFail } from '../utils/auditLogger.js';
 import { KYC_RULES, kycStateOf, faceFailedByAdminOf } from './userAdmin.controller.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (id) => mongoose.Types.ObjectId.isValid(id);
 
@@ -135,7 +136,7 @@ const getKycReview = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -177,7 +178,7 @@ const overrideKycStep = async (req, res) => {
 
     return res.status(200).json({ message: 'kyc updated', data: { step, status } });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -206,7 +207,7 @@ const revealKycDocuments = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -358,7 +359,7 @@ const listKycQueue = async (req, res) => {
       pagination: { page, limit, total, pages: Math.max(1, Math.ceil(total / limit)) },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -400,7 +401,7 @@ const kycQueueSummary = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 

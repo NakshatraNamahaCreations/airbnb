@@ -19,6 +19,7 @@ import AuditLog from '../models/auditLog.model.js';
 import Admin from '../models/admin.model.js';
 import { todayUtc, stageOf } from './bookingAdmin.controller.js';
 import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (id) => mongoose.Types.ObjectId.isValid(id) && /^[0-9a-f]{24}$/i.test(String(id));
 const DAY = 24 * 60 * 60 * 1000;
@@ -170,7 +171,7 @@ const listPayments = async (req, res) => {
 
     return res.status(200).json({ data, pagination: buildPaginationMeta(total, page, limit) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -261,7 +262,7 @@ const paymentsSummary = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -454,7 +455,7 @@ const getPaymentAdmin = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 

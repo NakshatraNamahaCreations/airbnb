@@ -13,6 +13,7 @@ import mongoose from 'mongoose';
 import Feedback from '../models/feedback.model.js';
 import { writeAudit } from '../utils/auditLogger.js';
 import { parsePagination, buildPaginationMeta } from '../utils/pagination.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (id) => mongoose.Types.ObjectId.isValid(id);
 const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -142,7 +143,7 @@ const listFeedbacks = async (req, res) => {
     const total = result.total[0]?.n || 0;
     return res.status(200).json({ data: result.items.map(shape), pagination: buildPaginationMeta(total, page, limit) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -188,7 +189,7 @@ const feedbackSummary = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -212,7 +213,7 @@ const deleteFeedback = async (req, res) => {
     });
     return res.status(200).json({ message: 'deleted', data: { _id: fb._id } });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 

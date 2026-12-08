@@ -1848,6 +1848,25 @@ test('OTP: the store-review number signs in with its fixed code and sends no SMS
   assert.equal(r.status, 200, JSON.stringify(r.body));
 });
 
+test('unexpected errors say only "internal_error"; bad input gets a clear 4xx', async () => {
+  // A malformed id reaches a database call that throws: before, the driver's
+  // own text ("input must be a 24 character hex string…") went to the client.
+  let r = await call('GET', '/feedbacks/not-an-id/average', guestToken);
+  assert.equal(r.status, 500);
+  assert.deepEqual(r.body, { code: 'internal_error', message: 'internal_error' });
+  r = await call('GET', '/admin/users/summary?sort[$where]=1', adminToken);
+  assert.ok(!/hex string|Cast|mongo|BSON|at \w+ \(/i.test(r.text), r.text.slice(0, 200));
+
+  // Not JSON at all: a 400 that says so, not a 500.
+  const res = await fetch(`${BASE}/bookings/quote`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${guestToken}` },
+    body: '{"listingId": ',
+  });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).code, 'invalid_json');
+});
+
 test('security headers on; local development origins refused unless NODE_ENV is development', async () => {
   let r = await callFrom('192.0.2.200', 'GET', '/subscriptions/plan');
   assert.equal(r.headers.get('x-content-type-options'), 'nosniff');

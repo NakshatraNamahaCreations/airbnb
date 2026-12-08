@@ -13,6 +13,7 @@ import Booking from '../models/booking.model.js';
 import Listing from '../models/listing.model.js';
 import settingsService from '../services/settings.service.js';
 import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (id) => mongoose.Types.ObjectId.isValid(id);
 
@@ -200,7 +201,7 @@ const listUsers = async (req, res) => {
 
     return res.status(200).json({ message: 'Users fetched successfully', data, pagination: buildPaginationMeta(total, page, limit) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -247,7 +248,7 @@ const usersSummary = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 

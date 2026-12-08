@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import Feedback from '../models/feedback.model.js';
 import Listing from '../models/listing.model.js';
 import Booking from '../models/booking.model.js';
+import { serverError } from '../utils/serverError.js';
 
 // Add or update feedback (rating + review)
 /**
@@ -75,7 +76,7 @@ const saveReview = async (req, res, { partial }) => {
 
     return res.status(partial ? 200 : 201).json({ message: 'Feedback added/updated successfully', data: review });
   } catch (err) {
-    return res.status(500).json({ code: 'internal_error', message: err.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -95,7 +96,7 @@ const getFeedbacks = async(req, res) => {
       data: feedbacks,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    serverError(req, res, err);
   }
 };
 
@@ -113,7 +114,7 @@ const getListingAverageRating = async(req, res) => {
       result[0] || { avgRating: 0, total: 0 },
     );
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    serverError(req, res, err);
   }
 };
 
@@ -134,7 +135,7 @@ const deleteFeedback = async(req, res) => {
       data: newFeedback,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    serverError(req, res, err);
   }
 };
 

@@ -18,6 +18,7 @@ import bookingLifecycle from '../services/bookingLifecycle.service.js';
 import hostPlan from '../services/hostPlan.service.js';
 import hostAccount from '../services/hostAccount.service.js';
 import { markUserDeleted, markUserSuspended, releaseIfDeleted, findEmailOwner } from '../services/userStatus.service.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (s) => mongoose.Types.ObjectId.isValid(s);
 
@@ -52,7 +53,7 @@ const adminLogin = async (req, res) => {
 
     return res.status(200).json({ message: 'login successful', data: { token, admin: safeAdmin } });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -67,7 +68,7 @@ const getMe = async (req, res) => {
     if (!admin) return res.status(404).json({ message: 'admin not found' });
     return res.status(200).json({ message: 'admin profile fetched successfully', data: admin });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -119,7 +120,7 @@ const updateMe = async (req, res) => {
     });
     return res.status(200).json({ message: 'updated', data: safe, ...(token ? { token } : {}) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -135,7 +136,7 @@ const signOutEverywhere = async (req, res) => {
     await writeAudit(req, { action: 'admin.sessions_revoked', target: { model: 'Admin', id: admin._id }, payload: { by: 'self' } });
     return res.status(200).json({ message: 'signed out everywhere else', data: { token } });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -167,7 +168,7 @@ const getUserById = async (req, res) => {
       data: { user, stats: { bookings, listingsOwned, reviews } },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -238,7 +239,7 @@ const updateUser = async (req, res) => {
     await writeAudit(req, { action: 'user.update', target: { model: 'User', id }, payload: { fields: Object.keys(updates), ...(closure || {}) } });
     return res.status(200).json({ message: 'updated', data: user, ...(closure ? { closure } : {}) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -293,7 +294,7 @@ const getHostImpact = async (req, res) => {
     if (!(await User.exists({ _id: id }))) return res.status(404).json({ message: 'user not found' });
     return res.status(200).json({ data: await hostAccount.impact(id) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -317,7 +318,7 @@ const suspendUser = async (req, res) => {
     await writeAudit(req, { action: 'user.suspend', target: { model: 'User', id }, payload: { reason, ...closure } });
     return res.status(200).json({ message: 'user suspended', data: user, closure });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -344,7 +345,7 @@ const activateUser = async (req, res) => {
     await writeAudit(req, { action: 'user.activate', target: { model: 'User', id }, payload: { listingsShown } });
     return res.status(200).json({ message: 'user activated', data: user, listingsShown });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -363,7 +364,7 @@ const deleteUser = async (req, res) => {
     await writeAudit(req, { action: 'user.delete', target: { model: 'User', id }, payload: closure });
     return res.status(200).json({ message: 'user deleted (soft)', data: user, closure });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -420,7 +421,7 @@ const createHost = async (req, res) => {
 
     return res.status(201).json({ message: 'host created', data: user });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -483,7 +484,7 @@ const updateHost = async (req, res) => {
 
     return res.status(200).json({ message: 'host updated', data: updated });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -498,7 +499,7 @@ const upgradeToHost = async (req, res) => {
     await writeAudit(req, { action: 'user.upgrade_to_host', target: { model: 'User', id } });
     return res.status(200).json({ message: 'user became host successfully', data: user });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -511,7 +512,7 @@ const downgradeFromHost = async (req, res) => {
     await writeAudit(req, { action: 'user.downgrade_from_host', target: { model: 'User', id } });
     return res.status(200).json({ message: 'host role removed', data: user });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -529,7 +530,7 @@ const getUserBookings = async (req, res) => {
     ]);
     return res.status(200).json({ data: items, pagination: buildPaginationMeta(total, page, limit) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -615,7 +616,7 @@ const getUserSubscription = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -719,7 +720,7 @@ const grantPremium = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -742,7 +743,7 @@ const approveListing = async (req, res) => {
     await writeAudit(req, { action: 'listing.approve', target: { model: 'Listing', id } });
     return res.status(200).json({ message: 'approved', data: listing });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -760,7 +761,7 @@ const rejectListing = async (req, res) => {
     await writeAudit(req, { action: 'listing.reject', target: { model: 'Listing', id }, payload: { reason } });
     return res.status(200).json({ message: 'rejected', data: listing });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -773,7 +774,7 @@ const pauseListing = async (req, res) => {
     await writeAudit(req, { action: 'listing.pause', target: { model: 'Listing', id } });
     return res.status(200).json({ message: 'paused', data: listing });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -786,7 +787,7 @@ const activateListing = async (req, res) => {
     await writeAudit(req, { action: 'listing.activate', target: { model: 'Listing', id } });
     return res.status(200).json({ message: 'activated', data: listing });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -824,7 +825,7 @@ const cancelBookingByAdmin = async (req, res) => {
     await writeAudit(req, { action: 'booking.cancel', target: { model: 'Booking', id }, payload: { reason, refundMode: refundMode || 'full', refundPaise } });
     return res.status(200).json({ message: 'booking cancelled', data: booking, refundAmount: refundPaise });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -907,7 +908,7 @@ const refundPayment = async (req, res) => {
     await writeAudit(req, { action: 'payment.refund', target: { model: 'Payment', id }, payload: { amount, reason, bearer: bearer || null, razorpayRefundId: refundResponse.id, planCancelled: plan?.cancelled || false } });
     return res.status(200).json({ message: 'refund initiated', data: updated });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -985,7 +986,7 @@ const dashboardOverview = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 

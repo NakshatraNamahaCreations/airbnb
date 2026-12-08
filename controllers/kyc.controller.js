@@ -41,11 +41,10 @@ const generateKycToken = async (req, res) => {
 
 
   } catch (error) {
-    console.error("Generate KYC Token Error:", error);
+    console.error("Generate KYC Token Error:", error?.message);
     return res.status(500).json({
       success: false,
       message: "Failed to generate KYC access token",
-      error: error.message
     });
   }
 };
@@ -81,10 +80,9 @@ const getDigiLockerUrl = async (req, res) => {
     });
 
   } catch (error) {
-    console.error("getDigiLockerUrl Error:", error);
+    console.error("getDigiLockerUrl Error:", error?.message);
     return res.status(500).json({
       message: "Error generating DigiLocker URL",
-      error: error.message
     });
   }
 };
@@ -185,7 +183,6 @@ const initiateKyc = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to initiate KYC",
-      error: error?.response?.data || error.message
     });
   }
 };
@@ -322,15 +319,16 @@ user.aadhaar=true;
 
 
 
+    // This page opens in the DigiLocker browser: never echo the provider's
+    // Aadhaar/PAN data back. The app only looks at the status code.
     return res.status(200).json({
       message: "Callback received",
-      data: response.data
+      data: { status: "verified" }
     });
   } catch (error) {
-    console.error("Callback Error:", error);
+    console.error("Callback Error:", error?.message);
     return res.status(500).json({
       message: "Callback processing failed",
-      error: error.message
     });
   }
 };
@@ -386,10 +384,9 @@ const retrieveAadhaar = async (req, res) => {
       data
     });
   } catch (error) {
-    console.error("Retrieve Aadhaar Error:", error);
+    console.error("Retrieve Aadhaar Error:", error?.message);
     return res.status(500).json({
       message: "Failed to retrieve Aadhaar data",
-      error: error.message
     });
   }
 };
@@ -447,10 +444,9 @@ const faceMatch = async (req, res) => {
       result
     });
   } catch (error) {
-    console.error("Face Match Error:", error);
+    console.error("Face Match Error:", error?.message);
     return res.status(500).json({
       message: "Face match failed",
-      error: error.message
     });
   }
 };
@@ -462,7 +458,6 @@ const generateFaceToken = async (req, res) => {
       client_id: process.env.MEON_IPV_CLIENT_ID,
       client_secret: process.env.MEON_IPV_CLIENT_SECRET
     };
-    console.log("SENDING PAYLOAD:", payload);
 
 
     const response = await axios.post("https://face-finder.meon.co.in/backend/generate_token_for_ipv_credentials",
@@ -472,7 +467,6 @@ const generateFaceToken = async (req, res) => {
       }
     );
 
-    console.log("response.data: ", response.data)
 
     const ipvToken = response?.data?.data?.token;   // ✅ FIXED
 
@@ -488,11 +482,10 @@ const generateFaceToken = async (req, res) => {
     });
 
   } catch (error) {
-    console.error("Generate IPV Token Error:", error.response?.data || error.message);
+    console.error("Generate IPV Token Error:", error?.message);
     return res.status(500).json({
       success: false,
       message: "Failed to generate IPV token",
-      error: error.response?.data || error.message
     });
   }
 };

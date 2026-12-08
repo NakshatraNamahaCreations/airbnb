@@ -12,6 +12,7 @@ import Feedback from '../models/feedback.model.js';
 import AuditLog from '../models/auditLog.model.js';
 import listingVisibility from '../services/listingVisibility.service.js';
 import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (id) => /^[0-9a-f]{24}$/i.test(String(id || ''));
 const DAY = 24 * 60 * 60 * 1000;
@@ -171,7 +172,7 @@ const listListings = async (req, res) => {
 
     return res.status(200).json({ data, pagination: buildPaginationMeta(total, page, limit) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -227,7 +228,7 @@ const listingsSummary = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -269,7 +270,7 @@ const listingCities = async (req, res) => {
 
     return res.status(200).json({ data });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -431,7 +432,7 @@ const getListingAdmin = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 

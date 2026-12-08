@@ -449,6 +449,8 @@ See [backend_data.md](backend_data.md) for full request/response detail. Summary
 - [utils/pagination.js](utils/pagination.js) — `parsePagination(query)` (returns `{ page, limit, skip, sort, q }`) + `buildPaginationMeta(total, page, limit)`.
 - [utils/auditLogger.js](utils/auditLogger.js) — `writeAudit(req, { action, target, payload })`. Best-effort, never throws.
 - [middlewares/rateLimit.js](middlewares/rateLimit.js) — request limits; see "Rate limits" in section 7a.
+- [utils/serverError.js](utils/serverError.js) — unexpected failures: logs the real error (method, path, message, top of stack) and answers `500 { code: 'internal_error', message: 'internal_error' }`. Internal text never reaches clients. The global handler in `index.js` uses it too; errors raised on purpose (`utils/error.js` classes, or a numeric `statusCode`) keep their message, Mongoose validation becomes `422 validation_failed`, a bad id `400 invalid_id`, a malformed body `400 invalid_json`.
+- [utils/logger.js](utils/logger.js) — log lines include their extra fields as JSON (booking id, payment id, error). The request log hides `t`, `token`, `client_token`, `state` and `otp` query values.
 - [scripts/seedSuperAdmin.js](scripts/seedSuperAdmin.js) — one-off admin seeding.
 - [scripts/hideInactiveHostListings.js](scripts/hideInactiveHostListings.js) — one-off: hide listings of hosts suspended or deleted before listings were hidden automatically, and of owners that no longer exist. Dry run by default; always saves the affected listings to `backups/` first; `--apply` to change. Run it right after deploying the code that hides inactive hosts' listings.
 

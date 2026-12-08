@@ -9,16 +9,17 @@ import settingsService from '../services/settings.service.js';
 import hostPlan from '../services/hostPlan.service.js';
 import hostPlanOptions from '../services/hostPlanOptions.js';
 import { writeAudit } from '../utils/auditLogger.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (id) => mongoose.Types.ObjectId.isValid(id);
 
 const sendError = (res, err) => {
   if (err?.statusCode) return res.status(err.statusCode).json({ code: err.code, message: err.message });
-  return res.status(500).json({ message: 'internal_error', details: err?.message });
+  return serverError(null, res, err);
 };
 
 /* -------------------------------------------------------------------------- */
-/* SETTINGS                                                                   */
+/* SETTINGS                                                                  */
 /* -------------------------------------------------------------------------- */
 
 /**

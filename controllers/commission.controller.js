@@ -12,6 +12,7 @@ import Listing from '../models/listing.model.js';
 import settingsService from '../services/settings.service.js';
 import pricingService from '../services/pricing.service.js';
 import { writeAudit } from '../utils/auditLogger.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (id) => mongoose.Types.ObjectId.isValid(id);
 
@@ -60,7 +61,7 @@ const setHostCommission = async (req, res) => {
       data: { commissionPct: value, defaultPct: settings.commission.defaultPct },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -91,7 +92,7 @@ const setListingCommission = async (req, res) => {
       data: { commissionPct: value },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -125,7 +126,7 @@ const getListingCommission = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -177,7 +178,7 @@ const hostEarningsPreview = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 

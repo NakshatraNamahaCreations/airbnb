@@ -17,6 +17,7 @@ import AuditLog from '../models/auditLog.model.js';
 import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
 import { writeAudit } from '../utils/auditLogger.js';
 import { SENSITIVE_ACTIONS } from './auditAdmin.controller.js';
+import { serverError } from '../utils/serverError.js';
 
 const ROLES = ['super_admin', 'admin', 'support'];
 const STATUSES = ['active', 'suspended'];
@@ -102,7 +103,7 @@ export const listAdmins = async (req, res) => {
     });
     return res.status(200).json({ data, pagination: buildPaginationMeta(total, page, limit) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -138,7 +139,7 @@ export const adminsSummary = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -167,7 +168,7 @@ export const createAdmin = async (req, res) => {
     await writeAudit(req, { action: 'admin.create', target: { model: 'Admin', id: admin._id }, payload: { email, role } });
     return res.status(201).json({ message: 'admin created', data: safe });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -239,7 +240,7 @@ export const updateAdmin = async (req, res) => {
     });
     return res.status(200).json({ message: 'updated', data: admin });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -262,6 +263,6 @@ export const deleteAdmin = async (req, res) => {
     });
     return res.status(200).json({ message: 'deleted' });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };

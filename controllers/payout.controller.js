@@ -12,16 +12,17 @@ import earnings from '../services/earnings.service.js';
 import fieldCrypto from '../utils/fieldCrypto.js';
 import { writeAudit, writeAuditOrFail } from '../utils/auditLogger.js';
 import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (id) => mongoose.Types.ObjectId.isValid(id);
 
 const sendError = (res, err) => {
   if (err?.statusCode) return res.status(err.statusCode).json({ code: err.code, message: err.message });
-  return res.status(500).json({ message: 'internal_error', details: err?.message });
+  return serverError(null, res, err);
 };
 
 /* -------------------------------------------------------------------------- */
-/* admin                                                                      */
+/* admin                                                                   */
 /* -------------------------------------------------------------------------- */
 
 const DAY = 24 * 60 * 60 * 1000;

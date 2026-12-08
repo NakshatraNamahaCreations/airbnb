@@ -17,6 +17,7 @@ import Payout from '../models/payout.model.js';
 import FeaturedArea from '../models/featured.model.js';
 import Suggestion from '../models/suggestion.model.js';
 import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (id) => typeof id === 'string' && mongoose.Types.ObjectId.isValid(id) && /^[a-f0-9]{24}$/i.test(id);
 const oid = (id) => new mongoose.Types.ObjectId(id);
@@ -280,7 +281,7 @@ export const listAuditLogs = async (req, res) => {
     ]);
     return res.status(200).json({ data: await withTargets(items), pagination: buildPaginationMeta(total, page, limit) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -354,6 +355,6 @@ export const auditSummary = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };

@@ -12,6 +12,7 @@ import Listing from '../models/listing.model.js';
 import listingVisibility from '../services/listingVisibility.service.js';
 import { writeAudit } from '../utils/auditLogger.js';
 import { presignPut, publicUrlFor } from '../config/s3Client.js';
+import { serverError } from '../utils/serverError.js';
 
 /**
  * Where uploaded area images go: the admin folder listing photos already use,
@@ -132,7 +133,7 @@ const listFeaturedAdmin = async (req, res) => {
     });
     return res.status(200).json({ data });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -144,7 +145,7 @@ const previewFeaturedArea = async (req, res) => {
     const visible = await listingVisibility.rules();
     return res.status(200).json({ data: await coverage(set.location.coordinates, set.radiusKm, visible) });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -158,7 +159,7 @@ const createFeaturedAdmin = async (req, res) => {
     await writeAudit(req, { action: 'featured.create', target: { model: 'FeaturedArea', id: area._id }, payload: set });
     return res.status(201).json({ message: 'featured area created', data: area });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -180,7 +181,7 @@ const updateFeaturedAdmin = async (req, res) => {
     });
     return res.status(200).json({ message: 'featured area updated', data: area });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -198,7 +199,7 @@ const deleteFeaturedAdmin = async (req, res) => {
     });
     return res.status(200).json({ message: 'featured area deleted' });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -212,7 +213,7 @@ const presignFeaturedImage = async (req, res) => {
     const upload = await presignPut({ key, contentType });
     return res.status(200).json({ data: { url: upload.url, publicUrl: upload.publicUrl } });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -229,7 +230,7 @@ const reorderFeaturedAdmin = async (req, res) => {
     await writeAudit(req, { action: 'featured.reorder', target: { model: 'FeaturedArea' }, payload: { ids } });
     return res.status(200).json({ message: 'order saved' });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 

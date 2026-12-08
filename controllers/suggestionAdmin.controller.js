@@ -11,6 +11,7 @@ import Listing from '../models/listing.model.js';
 import listingVisibility from '../services/listingVisibility.service.js';
 import { writeAudit } from '../utils/auditLogger.js';
 import { presignPut } from '../config/s3Client.js';
+import { serverError } from '../utils/serverError.js';
 
 const isOid = (id) => mongoose.Types.ObjectId.isValid(id) && /^[0-9a-f]{24}$/i.test(String(id));
 const EARTH_KM = 6378.1;
@@ -109,7 +110,7 @@ const listSuggestionsAdmin = async (req, res) => {
     });
     return res.status(200).json({ data, tapRadiusKm: TAP_RADIUS_KM });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -121,7 +122,7 @@ const previewSuggestion = async (req, res) => {
     const visible = await listingVisibility.rules();
     return res.status(200).json({ data: { ...(await coverage(set.location.coordinates, visible)), tapRadiusKm: TAP_RADIUS_KM } });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -136,7 +137,7 @@ const createSuggestionAdmin = async (req, res) => {
     await writeAudit(req, { action: 'suggestion.create', target: { model: 'Suggestion', id: doc._id }, payload: set });
     return res.status(201).json({ message: 'destination created', data: doc });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -158,7 +159,7 @@ const updateSuggestionAdmin = async (req, res) => {
     });
     return res.status(200).json({ message: 'destination updated', data: doc });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -172,7 +173,7 @@ const deleteSuggestionAdmin = async (req, res) => {
     await writeAudit(req, { action: 'suggestion.delete', target: { model: 'Suggestion', id }, payload: { place: doc.place, location: doc.location, imageUrl: doc.imageUrl || null } });
     return res.status(200).json({ message: 'destination deleted' });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -189,7 +190,7 @@ const reorderSuggestionsAdmin = async (req, res) => {
     await writeAudit(req, { action: 'suggestion.reorder', target: { model: 'Suggestion' }, payload: { ids } });
     return res.status(200).json({ message: 'order saved' });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -224,7 +225,7 @@ const bulkSuggestionsAdmin = async (req, res) => {
     await writeAudit(req, { action: 'suggestion.bulk', target: { model: 'Suggestion' }, payload: { added: docs.length, skipped: rows.length - docs.length } });
     return res.status(201).json({ data: { dryRun: false, added: docs.length, rows: report } });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
@@ -239,7 +240,7 @@ const presignSuggestionImage = async (req, res) => {
     const upload = await presignPut({ key, contentType });
     return res.status(200).json({ data: { url: upload.url, publicUrl: upload.publicUrl } });
   } catch (err) {
-    return res.status(500).json({ message: 'internal_error', details: err?.message });
+    return serverError(req, res, err);
   }
 };
 
