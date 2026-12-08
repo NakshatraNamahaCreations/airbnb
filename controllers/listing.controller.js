@@ -16,6 +16,7 @@ import dayjs from 'dayjs';
 import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
 import { writeAudit } from '../utils/auditLogger.js';
 import { publicListing, hidePrivateFields, clampRadius, MAX_GEO_RESULTS } from '../utils/publicListing.js';
+import { publicUrlFor } from '../config/s3Client.js';
 
 
 
@@ -131,6 +132,24 @@ const getMyListings = asyncHandler(async(req, res) => {
  * so a host can't point their listing at someone else's document.
  * Returns an error message, or null when valid.
  */
+const MAX_LISTING_IMAGES = 30;
+
+/**
+ * Photos a host may put on their listing: ones they uploaded (their own
+ * folder, as POST /uploads/me/presign returns them), or ones the listing
+ * already has (e.g. uploaded by an admin). Never someone else's photos or an
+ * outside link. Returns an error message, or null when valid.
+ */
+const checkHostImages = (imageUrls, userId, existing = []) => {
+  if (imageUrls === undefined) return null;
+  if (!Array.isArray(imageUrls)) return 'imageUrls must be a list';
+  if (imageUrls.length > MAX_LISTING_IMAGES) return `At most ${MAX_LISTING_IMAGES} photos`;
+  const ownPrefix = publicUrlFor(`listings/user/${userId}/`);
+  const kept = new Set(existing.map(String));
+  const bad = imageUrls.find((u) => typeof u !== 'string' || !(u.startsWith(ownPrefix) || kept.has(u)));
+  return bad === undefined ? null : 'imageUrls must be photos you uploaded';
+};
+
 const checkHostDocuments = (body, userId) => {
   const key = body.propertyProofKey;
   if (key !== undefined && key !== null && key !== '') {
@@ -171,7 +190,7 @@ const createMyListing = asyncHandler(async(req, res) => {
     registrationNumber,
   } = req.body;
 
-  const docError = checkHostDocuments(req.body, userId);
+  const docError = checkHostDocuments(req.body, userId) || checkHostImages(imageUrls, userId);
   if (docError) return res.status(422).json({ message: docError });
 
   // Basic required-field validation (Mongoose enums enforce state/amenities).
@@ -262,7 +281,7 @@ const updateMyListing = asyncHandler(async(req, res) => {
     throw new NotFoundError('Invalid ID');
   }
 
-  const listing = await Listing.findById(id).select('hostId status').lean();
+  const listing = await Listing.findById(id).select('hostId status imageUrls').lean();
   if (!listing) {
     return res.status(404).json({ message: 'Listing not found' });
   }
@@ -270,7 +289,8 @@ const updateMyListing = asyncHandler(async(req, res) => {
     return res.status(403).json({ code: 'forbidden', message: 'You do not own this listing' });
   }
 
-  const docError = checkHostDocuments(req.body, userId);
+  const docError = checkHostDocuments(req.body, userId)
+    || checkHostImages(req.body.imageUrls, userId, listing.imageUrls || []);
   if (docError) return res.status(422).json({ message: docError });
 
   const updateData = {};

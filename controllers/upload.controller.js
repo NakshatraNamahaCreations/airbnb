@@ -6,6 +6,17 @@ import asyncHandler from '../middlewares/asyncHandler.js';
 
 const slug = (s = '') => String(s).toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
 
+/**
+ * Listing photos go to a publicly readable folder, so only image types are
+ * signed (anything else, such as an HTML page, could be hosted there). The
+ * file name keeps the extension of its type, whatever the original was.
+ * These are the types the app and the admin panel send.
+ */
+const LISTING_IMAGE_TYPES = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/heic': 'heic',
+};
+const MAX_IMAGES_PER_REQUEST = 20;
+
 const presignListingImages = asyncHandler(async(req, res) => {
   const ownerId = req.adminId || req.userId;
   const ownerKind = req.adminId ? 'admin' : 'user';
@@ -14,15 +25,23 @@ const presignListingImages = asyncHandler(async(req, res) => {
   if (!Array.isArray(filesMeta) || filesMeta.length === 0) {
     return res.status(400).json({ ok: false, message: 'filesMeta required' });
   }
+  if (filesMeta.length > MAX_IMAGES_PER_REQUEST) {
+    return res.status(400).json({ ok: false, code: 'too_many_files', message: `At most ${MAX_IMAGES_PER_REQUEST} images at a time` });
+  }
+  const bad = filesMeta.find((f) => !LISTING_IMAGE_TYPES[f?.contentType]);
+  if (bad) {
+    return res.status(400).json({ ok: false, code: 'unsupported_image_type', message: 'unsupported_image_type' });
+  }
 
   const now = Date.now();
   const results = await Promise.all(
-    filesMeta.map((f, i) =>
-      presignPut({
-        key: `listings/${ownerKind}/${ownerId}/${now}_${i}_${slug(f.fileName)}`,
-        contentType: f.contentType || 'application/octet-stream',
-      }),
-    ),
+    filesMeta.map((f, i) => {
+      const base = slug(f.fileName).replace(/\.[a-z0-9]{1,5}$/, '').slice(0, 80) || 'photo';
+      return presignPut({
+        key: `listings/${ownerKind}/${ownerId}/${now}_${i}_${base}.${LISTING_IMAGE_TYPES[f.contentType]}`,
+        contentType: f.contentType,
+      });
+    }),
   );
 
   return res.status(200).json({ ok: true, uploads: results });

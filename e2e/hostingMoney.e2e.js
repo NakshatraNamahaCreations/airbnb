@@ -241,6 +241,30 @@ test('host: tax details before paying, then subscribe, become host, list', async
   // Someone else's document can't be attached.
   r = await call('PATCH', `/listings/me/${listingId}`, hostToken, { propertyProofKey: 'host-docs/someoneelse/property-proof_1.pdf' });
   assert.equal(r.status, 422);
+
+  // Photos: only the host's own uploads (or ones the listing already has).
+  const { publicUrlFor } = await import('../config/s3Client.js');
+  const own = publicUrlFor(`listings/user/${host._id}/1_0_room.jpg`);
+  const theirs = publicUrlFor('listings/user/000000000000000000000001/1_0_room.jpg');
+  for (const imageUrls of [[theirs], ['https://evil.example/x.jpg'], [own, 'javascript:alert(1)']]) {
+    r = await call('PATCH', `/listings/me/${listingId}`, hostToken, { imageUrls });
+    assert.equal(r.status, 422, JSON.stringify(imageUrls));
+  }
+  r = await call('PATCH', `/listings/me/${listingId}`, hostToken, { imageUrls: [own] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  // An admin-added photo already on the listing can be kept by the host.
+  const adminPhoto = publicUrlFor('listings/admin/abc/1_0_front.jpg');
+  await Listing.updateOne({ _id: listingId }, { $push: { imageUrls: adminPhoto } });
+  r = await call('PATCH', `/listings/me/${listingId}`, hostToken, { imageUrls: [adminPhoto, own] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+
+  // Upload links: images only, at most 20 at a time.
+  r = await call('POST', '/uploads/me/presign', hostToken, { filesMeta: [{ fileName: 'page.html', contentType: 'text/html' }] });
+  assert.equal(r.status, 400);
+  assert.equal(r.body.code, 'unsupported_image_type');
+  r = await call('POST', '/uploads/me/presign', hostToken, { filesMeta: Array.from({ length: 21 }, (_, i) => ({ fileName: `${i}.jpg`, contentType: 'image/jpeg' })) });
+  assert.equal(r.status, 400);
+  assert.equal(r.body.code, 'too_many_files');
 });
 
 test('guests see the listing only once approved', async () => {

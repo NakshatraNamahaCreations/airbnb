@@ -309,7 +309,12 @@ All paths under `/api/v1`. Auth column:
 ### 5.11 Uploads — [routes/upload.routes.js](routes/upload.routes.js)
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| POST | `/uploads/presign` | admin | S3 presigned PUT URLs for listing images |
+| POST | `/uploads/presign` | super_admin/admin | S3 presigned PUT URLs for listing images. `filesMeta: [{ fileName, contentType }]`, at most 20; types `image/jpeg`, `png`, `webp`, `gif`, `heic` only (else 400 `unsupported_image_type` / `too_many_files`). The stored name takes the extension of its type |
+| POST | `/uploads/me/presign` | user | The same, into the host's own folder |
+| POST | `/uploads/me/avatar` | user | Profile photo (jpeg, png, webp) |
+| POST | `/uploads/me/property-proof` | user | Private property document (pdf, jpeg, png) |
+
+A host's listing (`POST /listings/me`, `PATCH /listings/me/:id`) may only use photos from the host's own upload folder or photos already on that listing, at most 30 (else 422).
 
 ### 5.12 Payments — [routes/payment.routes.js](routes/payment.routes.js)
 | Method | Path | Auth | Purpose |
