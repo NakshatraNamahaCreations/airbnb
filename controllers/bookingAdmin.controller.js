@@ -17,6 +17,7 @@ import Feedback from '../models/feedback.model.js';
 import AuditLog from '../models/auditLog.model.js';
 import Admin from '../models/admin.model.js';
 import bookingLifecycle from '../services/bookingLifecycle.service.js';
+import refundPolicy from '../services/refundPolicy.service.js';
 import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
 import { serverError } from '../utils/serverError.js';
 
@@ -284,7 +285,7 @@ const bookingsSummary = async (req, res) => {
 const BOOKING_FIELDS = [
   '_id', 'status', 'listingId', 'guestId', 'hostId', 'checkInDate', 'checkOutDate', 'guests', 'message',
   'amountPaise', 'subtotalPaise', 'taxPaise', 'serviceFeePaise', 'currency', 'taxSnapshot', 'invoices', 'pricing',
-  'razorpayOrderId', 'razorpayPaymentId', 'cancellationPolicy', 'confirmedAt', 'cancelledAt', 'expiresAt',
+  'razorpayOrderId', 'razorpayPaymentId', 'cancellationPolicy', 'cancellationTerms', 'confirmedAt', 'cancelledAt', 'expiresAt',
   'cancellationReason', 'cancelledByAdminId', 'refundAmountPaise', 'refundOwedPaise', 'platformBorneRefundPaise', 'refundStatus', 'razorpayRefundId',
   'rejectionReason', 'completedAt', 'createdAt', 'updatedAt',
 ].join(' ');
@@ -475,6 +476,8 @@ const getBookingAdmin = async (req, res) => {
         })),
         review: review ? { _id: review._id, rating: review.rating, reviewText: review.reviewText || '', createdAt: review.createdAt } : null,
         refundNeedsAttention: refundStuck(booking, payment, now.getTime()),
+        // The terms this booking was made under (built-in ones, from midnight UTC, for older bookings).
+        cancellationTerms: refundPolicy.termsOfBooking(booking),
         cancel: {
           allowed,
           paid,

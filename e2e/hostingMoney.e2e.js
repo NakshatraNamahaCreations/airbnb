@@ -2349,6 +2349,29 @@ test('cancellation policies: admin edits the rules and refund check-in time; quo
   assert.equal(mine.cancellationTerms, undefined);
   const preview = (await call('GET', `/bookings/${order.body.bookingId}/cancel-preview`, guestToken)).body;
   assert.deepEqual(preview.cancellation.rules, mine.cancellation.rules);
+  // …and its refund: 50% under its own (old strict) terms, not 100% under the new ones.
+  const b1 = await Booking.findById(order.body.bookingId).lean();
+  assert.equal(preview.refundAmount, Math.floor(b1.subtotalPaise * 0.5) + Math.floor(b1.taxPaise * 0.5));
+  assert.ok(preview.refundAmount < preview.amountPaid);
+  // The admin booking page shows and previews the same stored terms.
+  const adminView = (await call('GET', `/admin/bookings/${order.body.bookingId}`, adminToken)).body.data;
+  assert.deepEqual([adminView.cancellationTerms.checkInTimeIst, adminView.cancellationTerms.rules], ['12:00', mine.cancellation.rules]);
+  assert.deepEqual([adminView.cancel.options.policy.refundPaise, adminView.cancel.options.policy.refundFraction], [preview.refundAmount, 0.5]);
+
+  // A booking made after the change gets the new terms: a full refund, and that is what is sent.
+  const later = { listingId, checkInDate: ymd(day + 4), checkOutDate: ymd(day + 5), guests: { adults: 1 } };
+  nextFreeDay = Math.max(nextFreeDay, day + 6);
+  const o2 = await call('POST', '/bookings/order', guestToken, later);
+  assert.equal(o2.status, 201, JSON.stringify(o2.body));
+  assert.deepEqual(o2.body.cancellation.rules, s.policies.strict);
+  assert.equal((await call('POST', '/bookings/verify', guestToken, { bookingId: o2.body.bookingId, ...gateway.pay(o2.body.orderId) })).status, 200);
+  const p2 = (await call('GET', `/bookings/${o2.body.bookingId}/cancel-preview`, guestToken)).body;
+  assert.equal(p2.refundAmount, p2.amountPaid);
+  const refundsBefore = gateway.refunds.length;
+  const c2 = await call('POST', `/bookings/${o2.body.bookingId}/cancel`, guestToken, { reason: 'plans changed' });
+  assert.equal(c2.status, 200, JSON.stringify(c2.body));
+  assert.equal(gateway.refunds.length, refundsBefore + 1);
+  assert.equal(gateway.refunds.at(-1).amount, p2.amountPaid);
 
   // Back to the built-in rules for anything after this test.
   await PlatformSettings.collection.updateOne({ key: 'platform' }, { $unset: { cancellation: '' } });
