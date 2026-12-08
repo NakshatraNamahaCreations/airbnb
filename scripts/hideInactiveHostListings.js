@@ -34,13 +34,14 @@ export const findAffected = async () => {
   const unmarked = await Listing.find({ hostInactive: null }).select('_id hostId').lean();
   const hostIds = [...new Set(unmarked.map((l) => String(l.hostId)).filter((id) => mongoose.isValidObjectId(id)))];
   const hosts = await User.find({ _id: { $in: hostIds } }).select('_id status').lean();
-  const statusOf = new Map(hosts.map((h) => [String(h._id), h.status]));
+  // A user found without a status is active (the schema default), not missing.
+  const statusOf = new Map(hosts.map((h) => [String(h._id), h.status || 'active']));
 
   const byReason = { suspended: [], deleted: [], missing: [] };
   for (const l of unmarked) {
-    const status = l.hostId ? statusOf.get(String(l.hostId)) : undefined;
-    if (!status) byReason.missing.push(l._id);
-    else if (status === 'suspended' || status === 'deleted') byReason[status].push(l._id);
+    const key = l.hostId ? String(l.hostId) : null;
+    if (!key || !statusOf.has(key)) byReason.missing.push(l._id);
+    else if (statusOf.get(key) === 'suspended' || statusOf.get(key) === 'deleted') byReason[statusOf.get(key)].push(l._id);
   }
   return byReason;
 };
