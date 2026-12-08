@@ -1682,3 +1682,52 @@ test('closing a host: admin chooses keep or cancel for upcoming stays; listings 
   views = (await call('GET', '/admin/listings/summary', adminToken)).body.data.views;
   assert.equal(views.all, views.review + views.live + views.hidden_host + views.hidden_no_plan + views.paused + views.rejected + views.draft);
 });
+
+test('closing a host through Edit user; a kept guest still sees the listing; suspend then delete hides for good; paused listings stay hidden', async () => {
+  const host3 = await User.create({ phone: '9000000889', name: 'Edited Host', roles: ['guest', 'host'], aadhaar: true, face: true });
+  const far = new Date(Date.now() + 400 * DAY);
+  const base = await Listing.findById(listingId).lean();
+  const make = (title, status) => Listing.create({
+    hostId: host3._id, title, status, pricePerNight: 1500, maxGuests: 2,
+    location: base.location, city: base.city, state: base.state, address: base.address, pincode: base.pincode,
+    bedrooms: base.bedrooms || 1, imageUrls: ['a.jpg'], hostSubActiveUntil: far,
+  });
+  const live = await make('Edited Host Villa', 'active');
+  const paused = await make('Edited Host Paused', 'paused');
+
+  const o = await call('POST', '/bookings/order', guestToken, { listingId: String(live._id), checkInDate: ymd(120), checkOutDate: ymd(121), guests: { adults: 1 } });
+  assert.equal(o.status, 201, JSON.stringify(o.body));
+  const v = await call('POST', '/bookings/verify', guestToken, { bookingId: o.body.bookingId, ...gateway.pay(o.body.orderId) });
+  assert.equal(v.status, 200, JSON.stringify(v.body));
+
+  // PATCH status follows the same rule as the suspend endpoint.
+  let r = await call('PATCH', `/admin/users/${host3._id}`, adminToken, { status: 'suspended', suspensionReason: 'checks' });
+  assert.equal(r.status, 422);
+  assert.equal(r.body.code, 'upcoming_bookings_choice_required');
+  assert.equal(r.body.impact.upcoming, 1);
+  assert.equal((await User.findById(host3._id).lean()).status, 'active');
+  r = await call('PATCH', `/admin/users/${host3._id}`, adminToken, { status: 'suspended', suspensionReason: 'checks', upcomingBookings: 'keep' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.closure.listingsHidden, 2, 'paused listings are marked too');
+  assert.equal(r.body.closure.upcomingBookings, 'keep');
+
+  // The guest whose stay was kept can still open the listing; others can't.
+  assert.equal((await call('GET', `/listings/${live._id}`, guestToken)).status, 200);
+  assert.equal((await call('GET', `/listings/${live._id}`, guest2Token)).status, 404);
+
+  // An admin un-pausing a listing of a suspended host doesn't make it live.
+  r = await call('POST', `/admin/listings/${paused._id}/activate`, adminToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await call('GET', `/listings/${paused._id}`, guest2Token)).status, 404);
+
+  // Suspended, then deleted: the marker becomes 'deleted' and stays.
+  r = await call('DELETE', `/admin/users/${host3._id}`, adminToken, { upcomingBookings: 'keep' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  for (const id of [live._id, paused._id]) {
+    assert.equal((await Listing.findById(id).lean()).hostInactive, 'deleted');
+  }
+  assert.equal((await Booking.findById(o.body.bookingId).lean()).status, 'confirmed', 'kept stay survives deletion');
+  r = await call('POST', `/admin/users/${host3._id}/activate`, adminToken);
+  assert.notEqual(r.status, 200, 'a deleted account cannot be reactivated');
+  assert.equal((await Listing.findById(live._id).lean()).hostInactive, 'deleted');
+});
