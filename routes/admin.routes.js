@@ -1,5 +1,6 @@
 import express from 'express';
 import { authenticateAdmin, authorizeAdminRoles } from '../middlewares/authMiddleware.js';
+import { adminLoginIpLimiter, adminLoginLimiter } from '../middlewares/rateLimit.js';
 import {
   adminLogin, adminLogout, getMe, updateMe, signOutEverywhere,
   getUserById, updateUser, suspendUser, activateUser, deleteUser, getHostImpact,
@@ -41,7 +42,7 @@ import {
 const router = express.Router();
 
 /* public admin endpoints */
-router.post('/login', adminLogin);
+router.post('/login', adminLoginIpLimiter, adminLoginLimiter, adminLogin);
 
 /* everything below requires a valid admin token */
 router.use(authenticateAdmin);

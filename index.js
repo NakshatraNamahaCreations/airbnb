@@ -6,6 +6,8 @@ import cors from "cors";
 import { apiLogger } from "./utils/logger.js";
 import morgan from "morgan";
 import compression from "compression";
+import helmet from "helmet";
+import { checkConfig } from "./utils/configCheck.js";
 
 import authRoutes from "./routes/auth.routes.js";
 import userRoutes from "./routes/user.routes.js";
@@ -36,7 +38,22 @@ try {
   process.exit(1);
 }
 
+checkConfig();
+
 const app = express();
+
+// One nginx in front: the client's address is the last X-Forwarded-For entry,
+// the one nginx adds. Needed for per-address rate limits and the audit log's
+// IP. TRUST_PROXY overrides the hop count (0 when nothing is in front).
+// Safe only if nginx sets the header itself:
+//   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+const trustProxy = Number(process.env.TRUST_PROXY ?? 1);
+app.set("trust proxy", Number.isInteger(trustProxy) && trustProxy >= 0 ? trustProxy : 1);
+
+// Security headers. The API serves JSON to the app and the admin panel on
+// other sites, so resources may be read cross-origin. The invoice page sets
+// its own Content-Security-Policy, which replaces helmet's.
+app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 
 app.use(compression());
 app.use(morgan("dev"));
@@ -53,9 +70,6 @@ app.use(
   cors({
     origin: function (origin, callback) {
       const allowedOrigins = [
-        "http://localhost:5173",
-        "http://127.0.0.1:5500",
-        "http://192.168.0.157:9000",
         "https://api.stayfinderindia.net",
         "https://api.stayfinder.com",
         "https://api.stayfinder.in",
@@ -69,13 +83,14 @@ app.use(
         allowedOrigins.push(...envOrigins);
       }
 
-      // In dev, allow any localhost / 127.0.0.1 origin (any port).
-      const isDevLocalhost =
-        process.env.NODE_ENV !== "production" &&
+      // Local addresses only when NODE_ENV is exactly "development". The live
+      // server must never accept a page running on someone's own machine.
+      const isDevLocal =
+        process.env.NODE_ENV === "development" &&
         origin &&
-        /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+        /^http:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+)(:\d+)?$/.test(origin);
 
-      if (!origin || allowedOrigins.includes(origin) || isDevLocalhost) {
+      if (!origin || allowedOrigins.includes(origin) || isDevLocal) {
         callback(null, true);
       } else {
         console.log(`origin blocked: ${origin}`);

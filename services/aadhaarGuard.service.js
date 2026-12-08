@@ -27,7 +27,13 @@ const normName = (s = '') =>
 
 // Keyed hash so the stored value can't be reversed or matched without the
 // server secret. Must stay the same once set, or existing keys stop matching.
-const KEY_SECRET = () => process.env.AADHAAR_KEY_SECRET || process.env.JWT_SECRET || 'aadhaar-key';
+// Falls back to JWT_SECRET, which is what live has used so far; never to a
+// fixed word anyone can read here.
+const KEY_SECRET = () => {
+  const secret = process.env.AADHAAR_KEY_SECRET || process.env.JWT_SECRET;
+  if (!secret) throw new Error('AADHAAR_KEY_SECRET (or JWT_SECRET) is not set');
+  return secret;
+};
 
 /**
  * Stable identity key for the Aadhaar fields saved from DigiLocker, or null

@@ -23,7 +23,7 @@ A short-stay / Airbnb-style booking platform backend. This document captures the
 
 Entry point: [index.js](index.js). Default port: `9000`.
 
-CORS allow-list: `http://localhost:5173`, `http://127.0.0.1:5500`, `http://192.168.0.157:9000`, `https://api.stayfinderindia.net`, `https://api.stayfinder.com`, `https://api.stayfinder.in`, plus anything in `process.env.FRONTEND_URLS` (comma-separated).
+CORS allow-list: `https://stay-finder-admin-panel.netlify.app`, `https://api.stayfinderindia.net`, `https://api.stayfinder.com`, `https://api.stayfinder.in`, plus anything in `process.env.FRONTEND_URLS` (comma-separated). Local addresses (`localhost`, `127.0.0.1`, `192.168.x.x`, any port) only when `NODE_ENV=development`. Security headers via `helmet`.
 
 In dev (`NODE_ENV !== 'production'`) **any** `http://localhost:<port>` or `http://127.0.0.1:<port>` origin is allowed automatically. Allowed methods: `GET, POST, PUT, DELETE, PATCH, OPTIONS`. Allowed headers: `Content-Type, Authorization`. Credentials enabled.
 
@@ -52,7 +52,7 @@ Folder map:
 - [models/](models/) — Mongoose schemas
 - [services/](services/) — booking & payment business logic
 - [middlewares/](middlewares/) — `authenticate`, `authenticateAdmin`, `authenticateAny`, `authorizeRoles`, `authorizeAdminRoles`, `asyncHandler`
-- [middleware/rateLimit.js](middleware/rateLimit.js) — OTP rate limiter (singular folder, separate from `middlewares/`)
+- [middlewares/rateLimit.js](middlewares/rateLimit.js) — request limits (OTP, sign-up, admin sign-in, payment orders)
 - [config/](config/) — DB connection, S3 client, stock images
 - [constants/enums.js](constants/enums.js) — STATES, AMENITIES, roles, suggested destinations
 - [utils/](utils/) — JWT minting, error classes, logger, OTP helpers, pagination, audit logger
@@ -446,7 +446,7 @@ See [backend_data.md](backend_data.md) for full request/response detail. Summary
 - [utils/logger.js](utils/logger.js) — winston `apiLogger` with daily rotate.
 - [utils/pagination.js](utils/pagination.js) — `parsePagination(query)` (returns `{ page, limit, skip, sort, q }`) + `buildPaginationMeta(total, page, limit)`.
 - [utils/auditLogger.js](utils/auditLogger.js) — `writeAudit(req, { action, target, payload })`. Best-effort, never throws.
-- [middleware/rateLimit.js](middleware/rateLimit.js) — `otpSendLimiter` applied to `/auth/otp` and `/auth/otp/verify`.
+- [middlewares/rateLimit.js](middlewares/rateLimit.js) — request limits; see "Rate limits" in section 7a.
 - [scripts/seedSuperAdmin.js](scripts/seedSuperAdmin.js) — one-off admin seeding.
 - [scripts/hideInactiveHostListings.js](scripts/hideInactiveHostListings.js) — one-off: hide listings of hosts suspended or deleted before listings were hidden automatically, and of owners that no longer exist. Dry run by default; always saves the affected listings to `backups/` first; `--apply` to change. Run it right after deploying the code that hides inactive hosts' listings.
 
@@ -503,7 +503,26 @@ FIELD_ENCRYPTION_KEY=<64 hex chars>   # required before hosts can save PAN / ban
                                       # back it up: encrypted data can't be read without it
 EXPIRY_JOB_INTERVAL_MIN=5       # optional
 EXPIRY_JOB_DISABLED=false       # set 'true' to disable in-process cron
+NODE_ENV=production             # 'development' only on a developer machine (allows local CORS origins)
+AADHAAR_KEY_SECRET              # Aadhaar duplicate-check key; falls back to JWT_SECRET. Set it to the
+                                # current JWT_SECRET value before ever changing JWT_SECRET
+BULK_SMS_API_ID / BULK_SMS_API_PASSWORD   # OTP SMS gateway
+TRUST_PROXY=1                   # proxies in front (nginx = 1, none = 0). nginx must set
+                                # proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+RATE_LIMIT_MULTIPLIER=1         # scales every rate limit; leave at 1 on live
 ```
+At startup the server logs a warning (never the value) for each of these that is missing or looks wrong ([utils/configCheck.js](utils/configCheck.js)).
+
+### Rate limits — [middlewares/rateLimit.js](middlewares/rateLimit.js)
+In memory, so correct for one server process. A refused request gets `429 { code: 'too_many_requests', message, retryAfterSeconds }` and a `Retry-After` header.
+
+| Endpoint | Limit |
+| --- | --- |
+| `POST /auth/otp`, `/auth/otp/verify` | 20 per 10 min per address |
+| `POST /auth/otp` | 5 SMS per 15 min per phone number (any written form) |
+| `POST /auth/register` | 10 per hour per address |
+| `POST /admin/login` | 5 failed per 15 min per address + email; 30 failed per 15 min per address. Successful sign-ins never count, and other addresses are not affected, so an admin can't be locked out by someone else |
+| `POST /bookings/order`, `/subscriptions/order` | 20 per 10 min per user |
 
 ### Expiry cron
 An in-process sweep ([services/expiryJob.service.js](services/expiryJob.service.js)) runs every `EXPIRY_JOB_INTERVAL_MIN` minutes (default 5) and flips any `pending_payment` `Booking` / `Subscription` whose `expiresAt` has passed to `status: 'expired'`. This frees up date ranges that a guest abandoned mid-payment.

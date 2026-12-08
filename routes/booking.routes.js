@@ -10,6 +10,7 @@ import {
   bookingHistory,
 } from '../controllers/booking.controller.js';
 import { authenticate } from '../middlewares/authMiddleware.js';
+import { orderLimiter } from '../middlewares/rateLimit.js';
 
 const router = express.Router();
 
@@ -17,7 +18,7 @@ router.use(authenticate);
 
 // New Razorpay flow
 router.post('/quote', quoteBooking);
-router.post('/order', createBookingOrder);
+router.post('/order', orderLimiter, createBookingOrder);
 router.post('/verify', verifyBookingPayment);
 router.post('/:bookingId/cancel', cancelBookingByGuest);
 router.get('/:bookingId/cancel-preview', cancelPreview);

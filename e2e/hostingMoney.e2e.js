@@ -77,6 +77,12 @@ const gateway = {
 };
 mock.module(url('../services/razorpay.service.js'), { exports: { default: gateway } });
 
+// SMS stand-in: OTP tests must never reach the real gateway.
+const smsSent = [];
+mock.module(url('../utils/sendOtpSms.js'), {
+  exports: { sendOtpSms: async (mobile, otp) => { smsSent.push({ mobile, otp }); return { ok: true }; } },
+});
+
 /* --------------------------------- server --------------------------------- */
 
 const { default: mongoose } = await import('mongoose');
@@ -1730,4 +1736,79 @@ test('closing a host through Edit user; a kept guest still sees the listing; sus
   r = await call('POST', `/admin/users/${host3._id}/activate`, adminToken);
   assert.notEqual(r.status, 200, 'a deleted account cannot be reactivated');
   assert.equal((await Listing.findById(live._id).lean()).hostInactive, 'deleted');
+});
+
+/* ------------------------ abuse limits and headers ------------------------ */
+
+// As nginx would send it: the client's address is the last X-Forwarded-For entry.
+const callFrom = async (ip, method, path, body, extraHeaders = {}) => {
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip, ...extraHeaders },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let json = null;
+  try { json = JSON.parse(await res.text()); } catch { /* not JSON */ }
+  return { status: res.status, body: json, headers: res.headers };
+};
+
+test('admin sign-in is throttled per address and email, never locked: other addresses and emails still work, successes never count', async () => {
+  const bcrypt = (await import('bcryptjs')).default;
+  const email = 'throttle-me@e2e.test';
+  await Admin.create({ name: 'Throttle', email, password: await bcrypt.hash('Right#Pass1', 10), role: 'admin', status: 'active' });
+  const attacker = '203.0.113.10';
+
+  for (let i = 0; i < 5; i += 1) {
+    const r = await callFrom(attacker, 'POST', '/admin/login', { email, password: `wrong-${i}` });
+    assert.equal(r.status, 401, `attempt ${i + 1}`);
+  }
+  let r = await callFrom(attacker, 'POST', '/admin/login', { email, password: 'wrong-again' });
+  assert.equal(r.status, 429);
+  assert.equal(r.body.code, 'too_many_requests');
+  assert.match(r.body.message, /Try again in \d+ minutes?\./);
+  assert.ok(r.body.retryAfterSeconds > 0);
+  assert.ok(Number(r.headers.get('retry-after')) > 0);
+  // Even the right password waits from that address…
+  r = await callFrom(attacker, 'POST', '/admin/login', { email, password: 'Right#Pass1' });
+  assert.equal(r.status, 429);
+
+  // …but the real admin, elsewhere, is not locked out.
+  r = await callFrom('198.51.100.20', 'POST', '/admin/login', { email, password: 'Right#Pass1' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  // And the attacker's address can still try other accounts (until the per-address cap).
+  r = await callFrom(attacker, 'POST', '/admin/login', { email: 'someone-else@e2e.test', password: 'x' });
+  assert.equal(r.status, 401);
+
+  // Successful sign-ins never count towards the limit.
+  for (let i = 0; i < 8; i += 1) {
+    r = await callFrom('198.51.100.21', 'POST', '/admin/login', { email, password: 'Right#Pass1' });
+    assert.equal(r.status, 200, `success ${i + 1}`);
+  }
+});
+
+test('OTP: one number gets at most 5 SMS per 15 minutes, whatever way it is written', async () => {
+  const before = smsSent.length;
+  const forms = ['9876501234', '+91 98765 01234', '09876501234', '919876501234', '98765-01234'];
+  for (const [i, phone] of forms.entries()) {
+    const r = await callFrom(`192.0.2.${i + 1}`, 'POST', '/auth/otp', { phone });
+    assert.equal(r.status, 200, `${phone}: ${JSON.stringify(r.body)}`);
+  }
+  const r = await callFrom('192.0.2.99', 'POST', '/auth/otp', { phone: '+919876501234' });
+  assert.equal(r.status, 429, 'the 6th, from a different address and format, is refused');
+  assert.equal(r.body.code, 'too_many_requests');
+  assert.equal(smsSent.length - before, 5);
+});
+
+test('security headers on; local development origins refused unless NODE_ENV is development', async () => {
+  let r = await callFrom('192.0.2.200', 'GET', '/subscriptions/plan');
+  assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  assert.ok(r.headers.get('strict-transport-security'));
+  assert.equal(r.headers.get('x-powered-by'), null);
+
+  for (const origin of ['http://localhost:5173', 'http://127.0.0.1:5500', 'http://192.168.0.157:9000']) {
+    r = await callFrom('192.0.2.201', 'GET', '/subscriptions/plan', undefined, { Origin: origin });
+    assert.equal(r.headers.get('access-control-allow-origin'), null, origin);
+  }
+  r = await callFrom('192.0.2.202', 'GET', '/subscriptions/plan', undefined, { Origin: 'https://stay-finder-admin-panel.netlify.app' });
+  assert.equal(r.headers.get('access-control-allow-origin'), 'https://stay-finder-admin-panel.netlify.app');
 });
