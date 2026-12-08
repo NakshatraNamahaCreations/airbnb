@@ -448,6 +448,7 @@ See [backend_data.md](backend_data.md) for full request/response detail. Summary
 - [utils/auditLogger.js](utils/auditLogger.js) — `writeAudit(req, { action, target, payload })`. Best-effort, never throws.
 - [middleware/rateLimit.js](middleware/rateLimit.js) — `otpSendLimiter` applied to `/auth/otp` and `/auth/otp/verify`.
 - [scripts/seedSuperAdmin.js](scripts/seedSuperAdmin.js) — one-off admin seeding.
+- [scripts/hideInactiveHostListings.js](scripts/hideInactiveHostListings.js) — one-off: hide listings of hosts suspended or deleted before listings were hidden automatically, and of owners that no longer exist. Dry run by default; always saves the affected listings to `backups/` first; `--apply` to change. Run it right after deploying the code that hides inactive hosts' listings.
 
 ---
 

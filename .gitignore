@@ -29,3 +29,5 @@ dist-ssr
 docs/
 eslint.config.js
 archive/
+# Data dumps from one-off scripts (contain listing data)
+backups/
