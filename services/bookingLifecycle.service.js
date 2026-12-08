@@ -327,10 +327,13 @@ const withSettleLock = async (bookingId, fn) => {
     { $set: { settleLockUntil: new Date(Date.now() + SETTLE_LOCK_MS) } },
     { new: true },
   );
+  // Wait longer than a lock can last, so a lock left by a stopped server is
+  // always taken over rather than failing the caller.
+  const giveUpAt = Date.now() + SETTLE_LOCK_MS + 5000;
   let held = false;
-  for (let i = 0; i < 200 && !held; i += 1) {
+  while (!held && Date.now() < giveUpAt) {
     held = Boolean(await take({ settleLockUntil: null }) || await take({ settleLockUntil: { $lt: new Date() } }));
-    if (!held) await sleep(25);
+    if (!held) await sleep(50);
   }
   if (!held) throw new Error(`booking ${bookingId} is being settled by another request; try again`);
   try {
@@ -527,25 +530,27 @@ const cancelBooking = async ({ bookingId, by, guestId, adminId, reason, refundMo
     sent = refund;
   }
 
+  if (sent) {
+    const recorded = await paymentRefunds.applyRefund({
+      razorpayPaymentId: claimed.razorpayPaymentId,
+      refundId: sent.id,
+      amountPaise: sendPaise,
+      reason,
+      status: sent.status,
+      adminId: isAdmin ? adminId : undefined,
+      createdAt: paymentRefunds.razorpayTime(sent),
+    });
+    claimed.refundStatus = 'initiated';
+    claimed.razorpayRefundId = sent.id;
+    claimed.refundOwedPaise = recorded?.payment?.refundOwedPaise || 0;
+    await claimed.save();
+  }
+  await availability.releaseNights(claimed._id);
+
   // Held so the refund's webhook, arriving now, can't settle this booking at
   // the same time.
   await withSettleLock(claimed._id, async () => {
-    if (sent) {
-      const recorded = await paymentRefunds.applyRefund({
-        razorpayPaymentId: claimed.razorpayPaymentId,
-        refundId: sent.id,
-        amountPaise: sendPaise,
-        reason,
-        status: sent.status,
-        adminId: isAdmin ? adminId : undefined,
-        createdAt: paymentRefunds.razorpayTime(sent),
-      });
-      claimed.refundStatus = 'initiated';
-      claimed.razorpayRefundId = sent.id;
-      claimed.refundOwedPaise = recorded?.payment?.refundOwedPaise || 0;
-      await claimed.save();
-      await assignCreditNotes(claimed._id, now);
-    }
+    if (sent) await assignCreditNotes(claimed._id, now);
     if (settlement) {
       try {
         await earnings.applyCancellation(claimed, settlement.hostPayoutPaise);
@@ -556,8 +561,6 @@ const cancelBooking = async ({ bookingId, by, guestId, adminId, reason, refundMo
       }
     }
   });
-
-  await availability.releaseNights(claimed._id);
 
   return { booking: claimed, refundPaise, policy };
 };

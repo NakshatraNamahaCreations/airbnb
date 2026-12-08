@@ -385,6 +385,16 @@ test('the same refund settled twice at once (API and webhook) gives one deductio
   assert.equal(notes.filter((n) => n.for === 'commission').length, 1, 'one commission credit note');
 });
 
+test('a settle lock left by a stopped server is taken over, and released after', async () => {
+  const b = await confirmedBooking();
+  await Booking.updateOne({ _id: b._id }, { $set: { settleLockUntil: new Date(Date.now() - 1000) } });
+  await lifecycle.cancelBooking({ bookingId: b._id, by: 'guest', guestId: b.guestId });
+  const after = await Booking.findById(b._id);
+  assert.equal(after.status, 'cancelled');
+  assert.equal(after.settleLockUntil, undefined);
+  assert.equal(lines()[0].status, 'void');
+});
+
 test('one host\'s payout never includes another host\'s earnings', async () => {
   const other = await newHost();
   await confirmedBooking({ checkInOffset: -2 });
