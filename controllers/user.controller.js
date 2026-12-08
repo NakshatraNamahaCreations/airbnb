@@ -10,6 +10,7 @@ import Favorite from '../models/favorite.model.js';
 import { PLACEHOLDER_IMAGE } from '../config/stockImages.js';
 import { LANGUAGES } from '../constants/enums.js';
 import { markUserDeleted, findEmailOwner } from '../services/userStatus.service.js';
+import hostAccount from '../services/hostAccount.service.js';
 import { publicUrlFor } from '../config/s3Client.js';
 
 
@@ -448,8 +449,17 @@ const updateUser = asynchandler(async(req, res) => {
  * are released so they can be used to register again.
  */
 const deleteMe = asynchandler(async(req, res) => {
+  // A host can't walk away from guests who are booked or staying: no admin is
+  // here to decide about those stays, so deleting waits until they're over.
+  if (await hostAccount.hasActiveStays(req.userId)) {
+    return res.status(409).json({
+      code: 'host_has_active_stays',
+      message: 'You have guests booked or staying at your listings. You can delete your account after those stays end, or contact support.',
+    });
+  }
   const user = await markUserDeleted(req.userId, { by: 'self' });
   if (!user) throw new NotFoundError('User not found');
+  await hostAccount.hideListings(req.userId, 'deleted');
   return res.status(200).json({ message: 'account_deleted' });
 });
 

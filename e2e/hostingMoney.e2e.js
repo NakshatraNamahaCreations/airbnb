@@ -871,7 +871,7 @@ test('admin listings list: tabs split all listings exactly, the review queue say
 
   const s = (await call('GET', '/admin/listings/summary', adminToken)).body.data;
   const v = s.views;
-  assert.equal(v.all, v.review + v.live + v.hidden_no_plan + v.paused + v.rejected + v.draft);
+  assert.equal(v.all, v.review + v.live + v.hidden_host + v.hidden_no_plan + v.paused + v.rejected + v.draft);
   for (const [view, n] of Object.entries(v)) {
     const r = await call('GET', `/admin/listings?view=${view}&limit=100`, adminToken);
     assert.equal(r.status, 200);
@@ -1610,4 +1610,75 @@ test('listing pages: guests see the host\'s name only and no internal fields; th
   const viewed = r.body.data.find((x) => String(x.listing?._id) === String(listingId));
   assert.ok(viewed, 'the listing just opened is in recently viewed');
   for (const f of PRIVATE_LISTING_FIELDS) assert.equal(viewed.listing[f], undefined, `no ${f} in recently viewed`);
+});
+
+test('closing a host: admin chooses keep or cancel for upcoming stays; listings hide and come back; hosts can\'t self-delete with guests booked', async () => {
+  // A second host with one live listing, so the main test host is untouched.
+  const host2 = await User.create({ phone: '9000000888', name: 'Closing Host', roles: ['guest', 'host'], aadhaar: true, face: true });
+  const host2Token = generateToken(host2._id, ['guest', 'host'], '');
+  const far = new Date(Date.now() + 400 * DAY);
+  const base = await Listing.findById(listingId).lean();
+  const l2 = await Listing.create({
+    hostId: host2._id, title: 'Closing Host Villa', status: 'active', pricePerNight: 1500, maxGuests: 2,
+    location: base.location, city: base.city, state: base.state, address: base.address, pincode: base.pincode,
+    bedrooms: base.bedrooms || 1, imageUrls: ['a.jpg'], hostSubActiveUntil: far,
+  });
+  const order = async (day) => {
+    const o = await call('POST', '/bookings/order', guestToken, { listingId: String(l2._id), checkInDate: ymd(day), checkOutDate: ymd(day + 1), guests: { adults: 1 } });
+    assert.equal(o.status, 201, JSON.stringify(o.body));
+    const paid = gateway.pay(o.body.orderId);
+    const v = await call('POST', '/bookings/verify', guestToken, { bookingId: o.body.bookingId, ...paid });
+    assert.equal(v.status, 200, JSON.stringify(v.body));
+    return o.body.bookingId;
+  };
+  const booking1 = await order(90);
+
+  // The host can't delete themselves while a guest is booked.
+  let r = await call('DELETE', '/users/me', host2Token);
+  assert.equal(r.status, 409);
+  assert.equal(r.body.code, 'host_has_active_stays');
+  assert.equal((await User.findById(host2._id).lean()).status, 'active');
+
+  // The admin sees what closing would touch, and must choose.
+  r = await call('GET', `/admin/users/${host2._id}/host-impact`, adminToken);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data.upcoming, 1);
+  assert.equal(r.body.data.liveListings, 1);
+  r = await call('POST', `/admin/users/${host2._id}/suspend`, adminToken, { reason: 'checks' });
+  assert.equal(r.status, 422);
+  assert.equal(r.body.code, 'upcoming_bookings_choice_required');
+  assert.equal((await User.findById(host2._id).lean()).status, 'active', 'nothing happens without a choice');
+
+  // Suspend, keeping the stay: listing hidden and not bookable, booking kept.
+  r = await call('POST', `/admin/users/${host2._id}/suspend`, adminToken, { reason: 'checks', upcomingBookings: 'keep' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.closure.listingsHidden, 1);
+  assert.equal((await Booking.findById(booking1).lean()).status, 'confirmed');
+  assert.equal((await call('GET', `/listings/${l2._id}`, guest2Token)).status, 404);
+  r = await call('POST', '/bookings/quote', guest2Token, { listingId: String(l2._id), checkInDate: ymd(95), checkOutDate: ymd(96), guests: { adults: 1 } });
+  assert.equal(r.body.code, 'LISTING_UNAVAILABLE');
+  let views = (await call('GET', '/admin/listings/summary', adminToken)).body.data.views;
+  assert.ok(views.hidden_host >= 1);
+  assert.equal(views.all, views.review + views.live + views.hidden_host + views.hidden_no_plan + views.paused + views.rejected + views.draft);
+
+  // Reactivate: the listing is back.
+  r = await call('POST', `/admin/users/${host2._id}/activate`, adminToken);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.listingsShown, 1);
+  assert.equal((await call('GET', `/listings/${l2._id}`, guest2Token)).status, 200);
+
+  // Delete, cancelling the upcoming stay: the guest is refunded in full.
+  const refundsBefore = gateway.refunds.length;
+  r = await call('DELETE', `/admin/users/${host2._id}`, adminToken, { upcomingBookings: 'cancel' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.closure.cancelled, 1);
+  assert.deepEqual(r.body.closure.failedToCancel, []);
+  const cancelled = await Booking.findById(booking1).lean();
+  assert.equal(cancelled.status, 'cancelled_by_admin');
+  assert.equal(cancelled.refundAmountPaise, cancelled.amountPaise);
+  assert.equal(gateway.refunds.length, refundsBefore + 1);
+  assert.equal((await Listing.findById(l2._id).lean()).hostInactive, 'deleted');
+  assert.equal((await call('GET', `/listings/${l2._id}`, guest2Token)).status, 404);
+  views = (await call('GET', '/admin/listings/summary', adminToken)).body.data.views;
+  assert.equal(views.all, views.review + views.live + views.hidden_host + views.hidden_no_plan + views.paused + views.rejected + views.draft);
 });

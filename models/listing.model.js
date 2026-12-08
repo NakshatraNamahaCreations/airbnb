@@ -46,6 +46,11 @@ const listingSchema = new mongoose.Schema({
   // guest-facing queries can hide listings of hosts without an active plan.
   hostSubActiveUntil: { type: Date, index: true },
 
+  // Set while the host can't host: suspended, deleted, or the account no
+  // longer exists ('missing'). Guest-facing queries hide these listings
+  // (hostAccount.service); empty means the host is fine.
+  hostInactive: { type: String, enum: ['suspended', 'deleted', 'missing'], index: true },
+
   // Proof the host may rent this place out (ownership document or the
   // owner's NOC): a private storage key, viewed by admins through a short-lived link.
   propertyProofKey: { type: String },

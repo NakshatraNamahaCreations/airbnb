@@ -16,6 +16,7 @@ import { writeAudit } from '../utils/auditLogger.js';
 import razorpayService from '../services/razorpay.service.js';
 import bookingLifecycle from '../services/bookingLifecycle.service.js';
 import hostPlan from '../services/hostPlan.service.js';
+import hostAccount from '../services/hostAccount.service.js';
 import { markUserDeleted, markUserSuspended, releaseIfDeleted, findEmailOwner } from '../services/userStatus.service.js';
 
 const isOid = (s) => mongoose.Types.ObjectId.isValid(s);
@@ -195,11 +196,19 @@ const updateUser = async (req, res) => {
     // sessions are revoked and identifiers released consistently.
     const nextStatus = updates.status;
     delete updates.status;
+    const becomingSuspended = nextStatus === 'suspended' && current.status !== 'suspended';
+    // Closing a host here follows the same rules as the dedicated endpoints.
+    const plan = nextStatus === 'deleted' || becomingSuspended
+      ? await closurePlan(id, req.body?.upcomingBookings)
+      : null;
+    if (plan?.error) return res.status(422).json(plan.error);
+
     if (nextStatus === 'deleted') {
       if (Object.keys(updates).length) await User.updateOne({ _id: id }, { $set: updates }, { runValidators: true });
       const user = await markUserDeleted(id, { by: 'admin' });
-      await writeAudit(req, { action: 'user.delete', target: { model: 'User', id } });
-      return res.status(200).json({ message: 'updated', data: user });
+      const closure = await closeHost(req, id, 'deleted', plan);
+      await writeAudit(req, { action: 'user.delete', target: { model: 'User', id }, payload: closure });
+      return res.status(200).json({ message: 'updated', data: user, closure });
     }
 
     const $unset = {};
@@ -208,7 +217,6 @@ const updateUser = async (req, res) => {
       $unset.suspendedAt = '';
       if (updates.suspensionReason === undefined) $unset.suspensionReason = '';
     }
-    const becomingSuspended = nextStatus === 'suspended' && current.status !== 'suspended';
     if (nextStatus === 'suspended') {
       updates.status = 'suspended';
       if (becomingSuspended) updates.suspendedAt = new Date();
@@ -221,27 +229,93 @@ const updateUser = async (req, res) => {
     const user = await User.findByIdAndUpdate(id, ops, { new: true, runValidators: true });
     if (!user) return res.status(404).json({ message: 'user not found' });
 
-    await writeAudit(req, { action: 'user.update', target: { model: 'User', id }, payload: { fields: Object.keys(updates) } });
-    return res.status(200).json({ message: 'updated', data: user });
+    let closure;
+    if (becomingSuspended) closure = await closeHost(req, id, 'suspended', plan);
+    if (nextStatus === 'active' && current.status === 'suspended') {
+      closure = { listingsShown: await hostAccount.showListings(id) };
+    }
+
+    await writeAudit(req, { action: 'user.update', target: { model: 'User', id }, payload: { fields: Object.keys(updates), ...(closure || {}) } });
+    return res.status(200).json({ message: 'updated', data: user, ...(closure ? { closure } : {}) });
   } catch (err) {
     return res.status(500).json({ message: 'internal_error', details: err?.message });
   }
 };
 
+/* -------------------------------------------------------------------------- */
+/* Closing a host: suspend or delete                                          */
+/* -------------------------------------------------------------------------- */
+
+const UPCOMING_CHOICES = ['keep', 'cancel'];
+
+/**
+ * When a host with upcoming paid stays is suspended or deleted, the admin
+ * must say what happens to those stays: 'keep' (guests still arrive, the host
+ * is paid as usual) or 'cancel' (each is cancelled with a full refund).
+ * Returns { error } (send as 422) or { impact, choice }.
+ */
+const closurePlan = async (userId, rawChoice) => {
+  const impact = await hostAccount.impact(userId);
+  if (impact.upcoming === 0) return { impact, choice: null };
+  if (!UPCOMING_CHOICES.includes(rawChoice)) {
+    return {
+      error: {
+        code: 'upcoming_bookings_choice_required',
+        message: `This host has ${impact.upcoming} upcoming paid booking${impact.upcoming === 1 ? '' : 's'}. Say whether to keep them or cancel and refund them.`,
+        impact,
+      },
+    };
+  }
+  return { impact, choice: rawChoice };
+};
+
+/** Hide the host's listings, then keep or cancel their upcoming stays. */
+const closeHost = async (req, userId, reason, plan) => {
+  const listingsHidden = await hostAccount.hideListings(userId, reason);
+  const outcome = plan.choice === 'cancel'
+    ? await hostAccount.cancelUpcoming(userId, { adminId: req.adminId, reason: `Host account ${reason}` })
+    : { cancelled: 0, failed: [] };
+  return {
+    listingsHidden,
+    upcoming: plan.impact.upcoming,
+    upcomingBookings: plan.choice,
+    cancelled: outcome.cancelled,
+    failedToCancel: outcome.failed,
+    inProgressKept: plan.impact.inProgress,
+  };
+};
+
+/** GET /admin/users/:id/host-impact — what suspending or deleting would touch. */
+const getHostImpact = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
+    if (!(await User.exists({ _id: id }))) return res.status(404).json({ message: 'user not found' });
+    return res.status(200).json({ data: await hostAccount.impact(id) });
+  } catch (err) {
+    return res.status(500).json({ message: 'internal_error', details: err?.message });
+  }
+};
+
+/** POST /admin/users/:id/suspend — { reason, upcomingBookings?: 'keep' | 'cancel' } */
 const suspendUser = async (req, res) => {
   try {
     const { id } = req.params;
     if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
-    const { reason } = req.body || {};
+    const { reason, upcomingBookings } = req.body || {};
     const current = await User.findById(id).select('status').lean();
     if (!current) return res.status(404).json({ message: 'user not found' });
     if (current.status === 'deleted') {
       return res.status(409).json({ code: 'user_deleted', message: 'Deleted accounts cannot be suspended' });
     }
+    const plan = await closurePlan(id, upcomingBookings);
+    if (plan.error) return res.status(422).json(plan.error);
+
     const user = await markUserSuspended(id, reason);
     if (!user) return res.status(404).json({ message: 'user not found' });
-    await writeAudit(req, { action: 'user.suspend', target: { model: 'User', id }, payload: { reason } });
-    return res.status(200).json({ message: 'user suspended', data: user });
+    const closure = await closeHost(req, id, 'suspended', plan);
+    await writeAudit(req, { action: 'user.suspend', target: { model: 'User', id }, payload: { reason, ...closure } });
+    return res.status(200).json({ message: 'user suspended', data: user, closure });
   } catch (err) {
     return res.status(500).json({ message: 'internal_error', details: err?.message });
   }
@@ -264,21 +338,30 @@ const activateUser = async (req, res) => {
         ? res.status(409).json({ code: 'user_deleted', message: 'Deleted accounts cannot be reactivated' })
         : res.status(404).json({ message: 'user not found' });
     }
-    await writeAudit(req, { action: 'user.activate', target: { model: 'User', id } });
-    return res.status(200).json({ message: 'user activated', data: user });
+    // Listings hidden by the suspension come back; ones the host or an admin
+    // paused stay paused (their own status was never touched).
+    const listingsShown = await hostAccount.showListings(id);
+    await writeAudit(req, { action: 'user.activate', target: { model: 'User', id }, payload: { listingsShown } });
+    return res.status(200).json({ message: 'user activated', data: user, listingsShown });
   } catch (err) {
     return res.status(500).json({ message: 'internal_error', details: err?.message });
   }
 };
 
+/** DELETE /admin/users/:id — body or query { upcomingBookings?: 'keep' | 'cancel' } */
 const deleteUser = async (req, res) => {
   try {
     const { id } = req.params;
     if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
+    if (!(await User.exists({ _id: id }))) return res.status(404).json({ message: 'user not found' });
+    const plan = await closurePlan(id, req.body?.upcomingBookings ?? req.query?.upcomingBookings);
+    if (plan.error) return res.status(422).json(plan.error);
+
     const user = await markUserDeleted(id, { by: 'admin' });
     if (!user) return res.status(404).json({ message: 'user not found' });
-    await writeAudit(req, { action: 'user.delete', target: { model: 'User', id } });
-    return res.status(200).json({ message: 'user deleted (soft)', data: user });
+    const closure = await closeHost(req, id, 'deleted', plan);
+    await writeAudit(req, { action: 'user.delete', target: { model: 'User', id }, payload: closure });
+    return res.status(200).json({ message: 'user deleted (soft)', data: user, closure });
   } catch (err) {
     return res.status(500).json({ message: 'internal_error', details: err?.message });
   }
@@ -911,7 +994,7 @@ export {
   adminLogin, adminLogout, getMe, updateMe, signOutEverywhere,
   // admins: see adminManage.controller.js
   // users
-  getUserById, updateUser, suspendUser, activateUser, deleteUser,
+  getUserById, updateUser, suspendUser, activateUser, deleteUser, getHostImpact,
   upgradeToHost, downgradeFromHost, getUserBookings, createHost, updateHost,
   grantPremium, getUserSubscription,
   // listings

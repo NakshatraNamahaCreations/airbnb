@@ -158,6 +158,11 @@ const checkStayRequest = async ({ listingId, checkInDate, checkOutDate, guests =
   if (!visible.isPublic(listing)) {
     throw new ValidationError('LISTING_UNAVAILABLE', 'Listing is not available for booking');
   }
+  // The host must still be able to host, even if the listing's marker lags.
+  const host = await User.findById(listing.hostId).select('status').lean();
+  if (!host || host.status !== 'active') {
+    throw new ValidationError('LISTING_UNAVAILABLE', 'Listing is not available for booking');
+  }
 
   const adults   = Number(guests.adults   || 0);
   const children = Number(guests.children || 0);

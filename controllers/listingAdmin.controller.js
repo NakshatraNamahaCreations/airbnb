@@ -22,24 +22,28 @@ const UNPAID = ['pending_payment', 'expired', 'failed', 'pending', 'rejected'];
 const MIN_PHOTOS = 3;
 
 /**
- * Tabs, one rule each. The last six split "all" exactly: "live" and
- * "hidden_no_plan" together are the listings approved for guests, split by
- * whether the host plan currently lets guests see them.
+ * Tabs, one rule each. The last seven split "all" exactly: "live",
+ * "hidden_host" and "hidden_no_plan" together are the listings approved for
+ * guests, split by whether the host can host and the host plan lets guests
+ * see them.
  */
 const viewRules = (planRequired, now = new Date()) => {
   const planOk = { hostSubActiveUntil: { $gt: now } };
   const planMissing = { $or: [{ hostSubActiveUntil: { $exists: false } }, { hostSubActiveUntil: null }, { hostSubActiveUntil: { $lte: now } }] };
+  // A suspended, deleted or missing host hides the listing first, whatever the plan says.
+  const hostOk = { hostInactive: null };
   return {
     all: {},
     review: { status: 'pending_review' },
-    live: planRequired ? { $and: [{ status: { $in: PUBLIC } }, planOk] } : { status: { $in: PUBLIC } },
-    hidden_no_plan: planRequired ? { $and: [{ status: { $in: PUBLIC } }, planMissing] } : { _id: null },
+    live: planRequired ? { $and: [{ status: { $in: PUBLIC } }, hostOk, planOk] } : { $and: [{ status: { $in: PUBLIC } }, hostOk] },
+    hidden_host: { $and: [{ status: { $in: PUBLIC } }, { hostInactive: { $ne: null } }] },
+    hidden_no_plan: planRequired ? { $and: [{ status: { $in: PUBLIC } }, hostOk, planMissing] } : { _id: null },
     paused: { status: 'paused' },
     rejected: { status: 'rejected' },
     draft: { status: 'draft' },
   };
 };
-const VIEWS = ['all', 'review', 'live', 'hidden_no_plan', 'paused', 'rejected', 'draft'];
+const VIEWS = ['all', 'review', 'live', 'hidden_host', 'hidden_no_plan', 'paused', 'rejected', 'draft'];
 
 const SORTS = {
   newest: { createdAt: -1, _id: -1 },
@@ -94,7 +98,7 @@ const buildFilter = async (query, q, rules) => {
 
 /**
  * GET /admin/listings
- *   view     all | review | live | hidden_no_plan | paused | rejected | draft
+ *   view     all | review | live | hidden_host | hidden_no_plan | paused | rejected | draft
  *   q        title, city, state, address, pincode, host name/phone/email, or listing id
  *   hostId, city, state, minPrice, maxPrice (rupees a night)
  *   missing  any: listings without a property proof or with fewer than 3 photos
@@ -149,7 +153,9 @@ const listListings = async (req, res) => {
         photoCount: (l.imageUrls || []).length,
         imageUrls: (l.imageUrls || []).slice(0, 4),
         visibleToGuests: visibility.isPublic(l),
-        hiddenByPlan: PUBLIC.includes(l.status) && !visibility.isPublic(l),
+        // Why an approved listing is hidden: the host can't host, or (otherwise) the plan.
+        hiddenByHost: PUBLIC.includes(l.status) ? (l.hostInactive || null) : null,
+        hiddenByPlan: PUBLIC.includes(l.status) && !l.hostInactive && !visibility.isPublic(l),
         // Approving won't make it live: a plan is required and the host has none.
         hostPlanMissing: visibility.planRequired && !(l.hostSubActiveUntil && new Date(l.hostSubActiveUntil) > now),
         missing: missingOf(l),
@@ -369,10 +375,11 @@ const getListingAdmin = async (req, res) => {
             ...(visibility.planRequired ? [{ key: 'host_plan', ok: planActive }] : []),
           ],
           visibleToGuests: visibility.isPublic(listing),
-          hiddenByPlan: PUBLIC.includes(listing.status) && !visibility.isPublic(listing),
+          hiddenByHost: PUBLIC.includes(listing.status) ? (listing.hostInactive || null) : null,
+          hiddenByPlan: PUBLIC.includes(listing.status) && !listing.hostInactive && !visibility.isPublic(listing),
           hostPlanMissing: visibility.planRequired && !planActive,
           planRequired: visibility.planRequired,
-          // Deleting or suspending a host does not hide their listings from guests.
+          // The owner's account. Suspending or deleting it hides the listing (hiddenByHost).
           hostAccount: !host ? 'missing' : host.status === 'active' ? 'active' : host.status,
         },
         host: host ? {

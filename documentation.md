@@ -222,6 +222,7 @@ All paths under `/api/v1`. Auth column:
 | GET | `/users/me` | user | Current user document |
 | GET | `/users/me/wishlists/overview` | user | Recently viewed + wishlists with cover images |
 | PATCH | `/users/me/:id` | user | Self-update (name/email/DoB/language) — `:id` is ignored, uses `req.userId`. Unsupported `language` → 400 `invalid_language` |
+| DELETE | `/users/me` | user | Delete own account. A host with guests booked or staying (paid, check-out after today) gets 409 `host_has_active_stays` and must wait until those stays end. Otherwise the account is deleted and the host's listings hidden for good |
 
 ### 5.3 Listings — [routes/listing.routes.js](routes/listing.routes.js)
 | Method | Path | Auth | Purpose |
@@ -386,10 +387,11 @@ See [backend_data.md](backend_data.md) for full request/response detail. Summary
 | GET | `/admin/users` | admin | Tabs via `view` (all, hosts, guests, kyc_in_progress, kyc_failed, suspended, deleted; "all" leaves out deleted accounts except when searching), `q` (name, phone, email, old phone/email of deleted accounts, or id), `kyc`, `plan`, `sort`. Rows carry `kyc` (judged by the aadhaar and face flags), `activity` and `hostPlan`, and no Aadhaar, PAN or selfie data |
 | GET | `/admin/users/summary` | admin | Tab counts, KYC breakdown, hosts with an active plan, new users this week, sign-ups per day for 30 days |
 | GET | `/admin/users/:id` | admin |
-| PATCH | `/admin/users/:id` | super_admin/admin |
-| POST | `/admin/users/:id/suspend` | super_admin/admin |
-| POST | `/admin/users/:id/activate` | super_admin/admin |
-| DELETE | `/admin/users/:id` | super_admin/admin |
+| PATCH | `/admin/users/:id` | super_admin/admin | A status change to suspended or deleted follows the same rules as the suspend and delete endpoints below (`upcomingBookings` in the body) |
+| GET | `/admin/users/:id/host-impact` | admin | What suspending or deleting would touch: liveListings, listings, upcoming (paid stays starting after today), upcomingPaidPaise, inProgress (always kept), owedPaise (unpaid earnings, always still payable) |
+| POST | `/admin/users/:id/suspend` | super_admin/admin | { reason, upcomingBookings?: 'keep' \| 'cancel' }. Hides the host's listings (`hostInactive: 'suspended'`). When the host has upcoming paid stays, `upcomingBookings` is required, else 422 `upcoming_bookings_choice_required` with `impact`; 'cancel' cancels each with a full refund. Returns `closure` {listingsHidden, upcoming, upcomingBookings, cancelled, failedToCancel[], inProgressKept} |
+| POST | `/admin/users/:id/activate` | super_admin/admin | Shows the listings hidden by a suspension again (`listingsShown`). Cancelled bookings stay cancelled |
+| DELETE | `/admin/users/:id` | super_admin/admin | Same choice and `closure` as suspend (`upcomingBookings` in the body or query); listings are hidden for good (`hostInactive: 'deleted'`) |
 | POST | `/admin/users/:id/upgrade-to-host` | super_admin/admin |
 | POST | `/admin/users/:id/downgrade-from-host` | super_admin/admin |
 | POST | `/admin/users/:id/grant-premium` | super_admin/admin |

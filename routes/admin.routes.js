@@ -2,7 +2,7 @@ import express from 'express';
 import { authenticateAdmin, authorizeAdminRoles } from '../middlewares/authMiddleware.js';
 import {
   adminLogin, adminLogout, getMe, updateMe, signOutEverywhere,
-  getUserById, updateUser, suspendUser, activateUser, deleteUser,
+  getUserById, updateUser, suspendUser, activateUser, deleteUser, getHostImpact,
   upgradeToHost, downgradeFromHost, getUserBookings, createHost, updateHost,
   approveListing, rejectListing, pauseListing, activateListing,
   cancelBookingByAdmin,
@@ -74,6 +74,7 @@ router.get('/users', listUsers);
 router.get('/users/summary', usersSummary);
 router.get('/users/:id', getUserById);
 router.patch('/users/:id', authorizeAdminRoles('super_admin', 'admin'), updateUser);
+router.get('/users/:id/host-impact', getHostImpact);
 router.post('/users/:id/suspend', authorizeAdminRoles('super_admin', 'admin'), suspendUser);
 router.post('/users/:id/activate', authorizeAdminRoles('super_admin', 'admin'), activateUser);
 router.delete('/users/:id', authorizeAdminRoles('super_admin', 'admin'), deleteUser);
