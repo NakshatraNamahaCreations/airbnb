@@ -32,8 +32,9 @@ const derive = (p) => {
   const failed = refunds.filter((r) => r.status === 'failed');
   let owed = 0;
   if (failed.length) {
-    // Refunds started after the first failure count towards it.
-    const since = Math.min(...failed.map((r) => time(r.failedAt || r.createdAt)));
+    // Refunds started after the first failed one was started count towards
+    // it (a re-send is always started after the refund it replaces).
+    const since = Math.min(...failed.map((r) => time(r.createdAt)));
     const resent = refunds.filter((r) => r.status !== 'failed' && time(r.createdAt) >= since);
     owed = Math.max(0, sum(failed) - sum(resent));
   }
@@ -89,11 +90,14 @@ const update = async (razorpayPaymentId, change) => {
  * Record a refund, or a new status for one already recorded. Moving into or
  * out of 'failed' takes its amount off, or puts it back on, refundedAmount.
  *
+ * `createdAt` is when Razorpay created the refund (its created_at), when
+ * known; otherwise `at`, the time it is recorded.
+ *
  * @returns {Promise<null|{ payment: object, isNew: boolean, failedNow: boolean }>}
  *   isNew      the refund wasn't recorded before
  *   failedNow  it was counted as refunded and has now failed
  */
-const applyRefund = async ({ razorpayPaymentId, refundId, amountPaise, status, reason, adminId, bearer, at = new Date() }) => {
+const applyRefund = async ({ razorpayPaymentId, refundId, amountPaise, status, reason, adminId, bearer, createdAt, at = new Date() }) => {
   const st = status || 'initiated';
   const out = await update(razorpayPaymentId, (draft) => {
     const entry = draft.refunds.find((r) => r.refundId === refundId);
@@ -104,7 +108,7 @@ const applyRefund = async ({ razorpayPaymentId, refundId, amountPaise, status, r
         amount,
         reason: reason || '',
         status: st,
-        createdAt: at,
+        createdAt: createdAt || at,
         ...(st === 'failed' ? { failedAt: at } : {}),
         ...(adminId ? { processedByAdminId: adminId } : {}),
         ...(bearer ? { bearer } : {}),
@@ -147,6 +151,9 @@ const addUnsentRefund = async ({ razorpayPaymentId, amountPaise, reason, at = ne
   return out ? out.payment : null;
 };
 
+/** Razorpay's created_at (unix seconds) as a Date, or undefined. */
+const razorpayTime = (entity) => (Number(entity?.created_at) > 0 ? new Date(Number(entity.created_at) * 1000) : undefined);
+
 /** What the payer is meant to get back in all: sent plus still owed. */
 const intendedRefundPaise = (payment) => (payment?.refundedAmount || 0) + (payment?.refundOwedPaise || 0);
 
@@ -169,6 +176,7 @@ export default {
   derive,
   applyRefund,
   addUnsentRefund,
+  razorpayTime,
   intendedRefundPaise,
   bookingRefundStatus,
   latestRefundId,

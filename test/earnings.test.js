@@ -312,17 +312,21 @@ test('a payout stopped part-way leaves no payout with a wrong amount, and its li
   assert.deepEqual([payout.amountPaise, payout.lineCount], [352400, 1]);
 });
 
-test('a payout whose save fails gives its lines back at once', async () => {
+test('a payout whose save may have failed keeps its lines until the sweep knows', async () => {
   await confirmedBooking({ checkInOffset: -2 });
-  const realCreate = Payout.create;
-  Payout.create = async () => { throw new Error('connection lost'); };
+  const realCreate = Payout.create.bind(Payout);
+  // The payout is written, but the reply is lost.
+  Payout.create = async (data) => { await realCreate(data); throw new Error('connection lost'); };
   try {
     await assert.rejects(earnings.createPayout({ hostId: host._id, adminId }), /connection lost/);
   } finally {
     Payout.create = realCreate;
   }
-  assert.equal(Payout.docs.length, 0);
-  assert.deepEqual(lines().map((l) => [l.status, l.payoutId]), [['open', undefined]]);
+  // Its line stays with it, so it can't go into a second payout.
+  assert.equal(await earnings.releaseOrphanedLines(new Date(Date.now() + 11 * 60 * 1000)), 0);
+  assert.equal(Payout.docs.length, 1);
+  assert.deepEqual([lines()[0].status, String(lines()[0].payoutId)], ['in_payout', String(Payout.docs[0]._id)]);
+  await assert.rejects(earnings.createPayout({ hostId: host._id, adminId }), (e) => e.code === 'NOTHING_TO_PAY');
 });
 
 test('lines claimed by a payout that was never saved are given back after 10 minutes', async () => {
@@ -364,6 +368,21 @@ test('cancelling a booking whose earlier refund failed sends that refund again w
   assert.deepEqual([p.refundedAmount, p.refundOwedPaise], [refundPaise + 50000, 0]);
   booking = await Booking.findById(b._id);
   assert.deepEqual([booking.refundAmountPaise, booking.refundOwedPaise], [refundPaise + 50000, 0]);
+});
+
+test('the same refund settled twice at once (API and webhook) gives one deduction and one credit note', async () => {
+  const b = await confirmedBooking({ checkInOffset: -2 });
+  await Booking.updateOne({ _id: b._id }, { $set: { 'invoices.stay': 'STY-1', 'invoices.commission': 'COM-1' } });
+  const payout = await earnings.createPayout({ hostId: host._id, adminId });
+  await earnings.markPaid({ payoutId: payout._id, adminId, reference: 'UTR1' });
+
+  await lifecycle.recordRefundOnPayment({ razorpayPaymentId: b.razorpayPaymentId, refundId: 'rfnd_dash', amountPaise: 50000, status: 'processed' });
+  await Promise.all([lifecycle.resettleAfterRefund(b._id), lifecycle.resettleAfterRefund(b._id)]);
+
+  assert.equal(lines().filter((l) => l.kind === 'adjustment').length, 1, 'one deduction');
+  const notes = (await Booking.findById(b._id)).invoices.creditNotes;
+  assert.equal(notes.filter((n) => n.for === 'stay').length, 1, 'one stay credit note');
+  assert.equal(notes.filter((n) => n.for === 'commission').length, 1, 'one commission credit note');
 });
 
 test('one host\'s payout never includes another host\'s earnings', async () => {

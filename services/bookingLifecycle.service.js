@@ -59,8 +59,8 @@ const recordCapturedPayment = async ({ booking, razorpayOrderId, razorpayPayment
  * recorded only its status is updated, so it is safe to call from both the
  * API path and the webhook. Returns true when the refund was newly recorded.
  */
-const recordRefundOnPayment = async ({ razorpayPaymentId, refundId, amountPaise, reason, status, adminId, bearer }) => {
-  const out = await paymentRefunds.applyRefund({ razorpayPaymentId, refundId, amountPaise, reason, status, adminId, bearer });
+const recordRefundOnPayment = async ({ razorpayPaymentId, refundId, amountPaise, reason, status, adminId, bearer, createdAt }) => {
+  const out = await paymentRefunds.applyRefund({ razorpayPaymentId, refundId, amountPaise, reason, status, adminId, bearer, createdAt });
   return Boolean(out?.isNew);
 };
 
@@ -263,6 +263,7 @@ const refundForTakenDates = async ({ booking, razorpayOrderId, razorpayPaymentId
       amountPaise: claimed.amountPaise,
       reason: 'dates_unavailable',
       status: refund.status,
+      createdAt: paymentRefunds.razorpayTime(refund),
     });
     return { outcome: 'dates_taken_refunded', booking: claimed };
   } catch (err) {
@@ -310,6 +311,35 @@ const settlementFor = (booking, totalRefundedPaise, at = new Date()) => {
   return { ...pricingService.settleAfterRefund(p, subtotalRefund, gstRefund), settledAt: at };
 };
 
+const SETTLE_LOCK_MS = 30 * 1000;
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/**
+ * Run `fn` while holding the booking's settle lock. Settling a refund reads
+ * the earning lines and credit notes and then adds to them, so two runs at
+ * once (the API and the webhook reporting one refund) could add twice; with
+ * the lock the second runs after the first and finds nothing left to add.
+ * A lock left by a stopped server expires after SETTLE_LOCK_MS.
+ */
+const withSettleLock = async (bookingId, fn) => {
+  const take = (filter) => Booking.findOneAndUpdate(
+    { _id: bookingId, ...filter },
+    { $set: { settleLockUntil: new Date(Date.now() + SETTLE_LOCK_MS) } },
+    { new: true },
+  );
+  let held = false;
+  for (let i = 0; i < 200 && !held; i += 1) {
+    held = Boolean(await take({ settleLockUntil: null }) || await take({ settleLockUntil: { $lt: new Date() } }));
+    if (!held) await sleep(25);
+  }
+  if (!held) throw new Error(`booking ${bookingId} is being settled by another request; try again`);
+  try {
+    return await fn();
+  } finally {
+    await Booking.updateOne({ _id: bookingId }, { $unset: { settleLockUntil: 1 } });
+  }
+};
+
 /**
  * A refund was made outside a cancellation (an admin refund on the payment
  * page, or one issued in the Razorpay dashboard). Bring the booking and the
@@ -325,7 +355,12 @@ const settlementFor = (booking, totalRefundedPaise, at = new Date()) => {
  *
  * Call it after the refund is on the Payment record. Safe to call again.
  */
-const resettleAfterRefund = async (bookingId, { platformBornePaise = 0 } = {}) => {
+const resettleAfterRefund = async (bookingId, opts = {}) => {
+  if (!(await Booking.findById(bookingId).select('_id').lean())) return null;
+  return withSettleLock(bookingId, () => resettleLocked(bookingId, opts));
+};
+
+const resettleLocked = async (bookingId, { platformBornePaise = 0 } = {}) => {
   if (platformBornePaise > 0) {
     await Booking.updateOne({ _id: bookingId }, { $inc: { platformBorneRefundPaise: platformBornePaise } });
   }
@@ -453,6 +488,7 @@ const cancelBooking = async ({ bookingId, by, guestId, adminId, reason, refundMo
     throw new ValidationError('NOT_CANCELABLE', 'Booking was changed by another request');
   }
 
+  let sent = null;
   if (sendPaise > 0) {
     let refund;
     try {
@@ -488,33 +524,40 @@ const cancelBooking = async ({ bookingId, by, guestId, adminId, reason, refundMo
       );
       throw new ValidationError('REFUND_FAILED', 'Refund could not be initiated');
     }
-
-    const recorded = await paymentRefunds.applyRefund({
-      razorpayPaymentId: claimed.razorpayPaymentId,
-      refundId: refund.id,
-      amountPaise: sendPaise,
-      reason,
-      status: refund.status,
-      adminId: isAdmin ? adminId : undefined,
-    });
-    claimed.refundStatus = 'initiated';
-    claimed.razorpayRefundId = refund.id;
-    claimed.refundOwedPaise = recorded?.payment?.refundOwedPaise || 0;
-    await claimed.save();
-    await assignCreditNotes(claimed._id, now);
+    sent = refund;
   }
+
+  // Held so the refund's webhook, arriving now, can't settle this booking at
+  // the same time.
+  await withSettleLock(claimed._id, async () => {
+    if (sent) {
+      const recorded = await paymentRefunds.applyRefund({
+        razorpayPaymentId: claimed.razorpayPaymentId,
+        refundId: sent.id,
+        amountPaise: sendPaise,
+        reason,
+        status: sent.status,
+        adminId: isAdmin ? adminId : undefined,
+        createdAt: paymentRefunds.razorpayTime(sent),
+      });
+      claimed.refundStatus = 'initiated';
+      claimed.razorpayRefundId = sent.id;
+      claimed.refundOwedPaise = recorded?.payment?.refundOwedPaise || 0;
+      await claimed.save();
+      await assignCreditNotes(claimed._id, now);
+    }
+    if (settlement) {
+      try {
+        await earnings.applyCancellation(claimed, settlement.hostPayoutPaise);
+      } catch (err) {
+        apiLogger.error('host earning not updated after cancellation — check this booking', {
+          bookingId: String(claimed._id), err: err.message,
+        });
+      }
+    }
+  });
 
   await availability.releaseNights(claimed._id);
-
-  if (settlement) {
-    try {
-      await earnings.applyCancellation(claimed, settlement.hostPayoutPaise);
-    } catch (err) {
-      apiLogger.error('host earning not updated after cancellation — check this booking', {
-        bookingId: String(claimed._id), err: err.message,
-      });
-    }
-  }
 
   return { booking: claimed, refundPaise, policy };
 };

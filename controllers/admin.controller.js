@@ -697,6 +697,7 @@ const refundPayment = async (req, res) => {
       reason,
       status: refundResponse.status,
       adminId: req.adminId,
+      createdAt: paymentRefunds.razorpayTime(refundResponse),
       ...(payment.bookingId ? { bearer } : {}),
     });
     const updated = await Payment.findById(id);

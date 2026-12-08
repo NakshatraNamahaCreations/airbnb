@@ -76,6 +76,14 @@ test('a refund sent after a failure replaces it; one sent before it doesn\'t', a
   assert.equal(refunds.intendedRefundPaise(p), 40000);
 });
 
+test('an older refund whose event is handled late (a retry) is not taken for a re-send', async () => {
+  await refunds.applyRefund({ razorpayPaymentId: PAY, refundId: 'rfnd_1', amountPaise: 30000, status: 'failed', at: at(10), createdAt: at(5) });
+  // Razorpay made rfnd_old before rfnd_1; we only hear of it now.
+  await refunds.applyRefund({ razorpayPaymentId: PAY, refundId: 'rfnd_old', amountPaise: 30000, status: 'processed', at: at(30), createdAt: at(2) });
+  const p = await payment();
+  assert.deepEqual([p.refundedAmount, p.refundOwedPaise], [30000, 30000]);
+});
+
 test('a refund Razorpay refused to start is owed like a failed one', async () => {
   await refunds.addUnsentRefund({ razorpayPaymentId: PAY, amountPaise: 100000, reason: 'dates_unavailable', at: at(0) });
   let p = await payment();

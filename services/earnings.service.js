@@ -150,21 +150,19 @@ const createPayout = async ({ hostId, adminId, note, now = new Date() }) => {
     );
   }
 
-  try {
-    return await Payout.create({
-      _id: payoutId,
-      hostId,
-      amountPaise: amount,
-      lineCount: claimed.length,
-      status: 'pending',
-      bank: { holderName: bank.holderName, accountLast4: bank.accountLast4, ifsc: bank.ifsc },
-      note: note || '',
-      createdByAdminId: adminId,
-    });
-  } catch (err) {
-    await release();
-    throw err;
-  }
+  // If this throws, the payout may still have been written (the reply was
+  // lost), so the lines are not given back here: releaseOrphanedLines does
+  // that later, and only if no payout with this id exists.
+  return Payout.create({
+    _id: payoutId,
+    hostId,
+    amountPaise: amount,
+    lineCount: claimed.length,
+    status: 'pending',
+    bank: { holderName: bank.holderName, accountLast4: bank.accountLast4, ifsc: bank.ifsc },
+    note: note || '',
+    createdByAdminId: adminId,
+  });
 };
 
 /** Lines older than this, claimed by a payout that was never saved, are given back. */

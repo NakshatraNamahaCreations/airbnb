@@ -57,7 +57,7 @@ const gateway = {
     return p;
   },
   async refundPayment({ paymentId, amountPaise }) {
-    const r = { id: `rfnd_e2e_${this.refunds.length + 1}`, payment_id: paymentId, amount: amountPaise, status: 'processed' };
+    const r = { id: `rfnd_e2e_${this.refunds.length + 1}`, payment_id: paymentId, amount: amountPaise, status: 'processed', created_at: Math.floor(Date.now() / 1000) };
     this.refunds.push(r);
     return r;
   },
@@ -1639,7 +1639,7 @@ test('refund failed, then sent again from the Razorpay dashboard: counted once, 
   assert.deepEqual([b.refundOwedPaise, b.refundAmountPaise, b.platformBorneRefundPaise, b.pricing.settlement.hostPayoutPaise], [10000, 10000, 10000, hostShare]);
 
   // Sent again from the Razorpay dashboard: we only hear of it by webhook.
-  const resend = { id: 'rfnd_dashboard_resend', payment_id: paid.razorpayPaymentId, amount: 10000, status: 'processed' };
+  const resend = { id: 'rfnd_dashboard_resend', payment_id: paid.razorpayPaymentId, amount: 10000, status: 'processed', created_at: Math.floor(Date.now() / 1000) };
   gateway.refunds.push(resend);
   await sendSignedWebhook({ event: 'refund.processed', created_at: 31, payload: { refund: { entity: { ...resend } } } }, 'evt_refund_resend');
   const p = await PaymentModel.findOne({ razorpayPaymentId: paid.razorpayPaymentId }).lean();
@@ -1668,6 +1668,44 @@ test('webhook: a failed payment is recorded with who tried to pay and how much; 
     payload: { payment: { entity: { id: 'pay_stranger_1', order_id: 'order_not_ours' } } },
   }, 'evt_failed_stranger');
   assert.equal(await PaymentModel.countDocuments({ razorpayPaymentId: 'pay_stranger_1' }), 0);
+});
+
+test('host plans: hosts with a plan now are counted once, including those only on time given by admins', async () => {
+  let s = (await call('GET', '/admin/settings', adminToken)).body.data;
+  const before = s.hostsOnPlan;
+  assert.equal(before.total, before.bought + before.givenOnly);
+  assert.ok(before.bought >= 1, 'the host bought a plan');
+  const given = await User.create({ phone: '9000000990', name: 'Given Time', roles: ['guest'] });
+  assert.equal((await call('POST', `/admin/users/${given._id}/grant-premium`, adminToken, { durationDays: 30, reason: 'e2e' })).status, 200);
+  s = (await call('GET', '/admin/settings', adminToken)).body.data;
+  assert.deepEqual(s.hostsOnPlan, { total: before.total + 1, bought: before.bought, givenOnly: before.givenOnly + 1 });
+  // Per-plan counts stay for bought plans only.
+  assert.equal(s.hostPlanQuotes.reduce((n, q) => n + q.activeHosts, 0) >= before.bought, true);
+});
+
+test('a refund on a plan payment that fails stays owed; sending it again adds no second credit note', async () => {
+  const { default: Subscription } = await import('../models/subscription.model.js');
+  const pay = await PaymentModel.findOne({ 'meta.kind': 'subscription', status: { $in: ['captured', 'partially_refunded'] } }).lean();
+  assert.ok(pay, 'a paid host plan');
+  let r = await call('POST', `/admin/payments/${pay._id}/refund`, adminToken, { amount: 100, reason: 'goodwill' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const refund = gateway.refunds.at(-1);
+  const sub0 = await Subscription.findById(pay.meta.subscriptionId).lean();
+  const notes = (sub0.creditNotes || []).length;
+
+  refund.status = 'failed';
+  await sendSignedWebhook({ event: 'refund.failed', created_at: 50, payload: { refund: { entity: { ...refund } } } }, 'evt_plan_refund_failed');
+  let p = await PaymentModel.findById(pay._id).lean();
+  assert.deepEqual([p.refundOwedPaise, p.refundedAmount], [100, (pay.refundedAmount || 0)]);
+  let sub = await Subscription.findById(pay.meta.subscriptionId).lean();
+  assert.deepEqual([sub.status, sub.refundedPaise, (sub.creditNotes || []).length], [sub0.status, sub0.refundedPaise, notes]);
+
+  r = await call('POST', `/admin/payments/${pay._id}/refund`, adminToken, { amount: 100, reason: 'sent again' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  p = await PaymentModel.findById(pay._id).lean();
+  assert.equal(p.refundOwedPaise, 0);
+  sub = await Subscription.findById(pay.meta.subscriptionId).lean();
+  assert.deepEqual([sub.status, sub.refundedPaise, (sub.creditNotes || []).length], [sub0.status, sub0.refundedPaise, notes]);
 });
 
 test('a listing with bookings can\'t be deleted, by its host or an admin; one with only unpaid checkouts can', async () => {

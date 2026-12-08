@@ -353,6 +353,9 @@ const handleRefundEvent = async (payload) => {
     amountPaise: amount,
     reason: notes?.reason || '',
     status,
+    // When Razorpay made it, not when this event was handled (a retried
+    // event can be handled much later).
+    createdAt: paymentRefunds.razorpayTime(real),
   });
   if (!recorded) {
     apiLogger.warn('webhook refund for a payment we have no record of', { razorpayPaymentId, refundId });

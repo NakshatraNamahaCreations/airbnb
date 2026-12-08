@@ -118,6 +118,9 @@ const bookingSchema = new mongoose.Schema({
   // again (mirrors Payment.refundOwedPaise). refundAmountPaise stays what the
   // guest is owed in all, so the host's share doesn't move with a failure.
   refundOwedPaise:    { type: Number, default: 0 },
+  // Held while the host's share and credit notes are being brought in line
+  // with a refund (bookingLifecycle.withSettleLock); expires on its own.
+  settleLockUntil:    { type: Date },
   razorpayRefundId:   { type: String },
 
   // legacy
