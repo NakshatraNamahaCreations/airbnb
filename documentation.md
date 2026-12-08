@@ -518,7 +518,7 @@ REVIEW_LOGINS=<10 digits>:<6 digits>[,...]   # store-review sign-in without SMS;
 At startup the server logs a warning (never the value) for each of these that is missing or looks wrong ([utils/configCheck.js](utils/configCheck.js)).
 
 ### Rate limits — [middlewares/rateLimit.js](middlewares/rateLimit.js)
-In memory, so correct for one server process. A refused request gets `429 { code: 'too_many_requests', message, retryAfterSeconds }` and a `Retry-After` header.
+In memory, so correct for one server process. A refused request gets `429 { code: 'too_many_requests', message, retryAfterSeconds }` and a `Retry-After` header. App-facing limits (OTP, register, orders) send the sentence as `detail` instead of `message`, because the app shows any `message` as-is (English) and has its own translated text for a 429 without one.
 
 | Endpoint | Limit |
 | --- | --- |

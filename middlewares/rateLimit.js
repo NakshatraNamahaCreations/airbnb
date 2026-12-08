@@ -7,6 +7,7 @@ import { normalizeIndianMobile, phoneDigits } from '../utils/phone.js';
  *
  * Clients are told when they can retry, in the API's own shape:
  *   429 { code: 'too_many_requests', message, retryAfterSeconds }
+ * (app-facing limits send `detail` instead of `message`; see `forApp`).
  *
  * RATE_LIMIT_MULTIPLIER scales every limit (default 1). Tests raise it
  * because all their requests come from one address. Never lower it to 0.
@@ -25,7 +26,12 @@ const minutesText = (seconds) => {
   return `${m} minute${m === 1 ? '' : 's'}`;
 };
 
-const limiter = ({ name, windowMinutes, max, key, message, failuresOnly = false }) =>
+/**
+ * `forApp`: the mobile app shows a JSON `message` as-is (English) but has its
+ * own translated text for a 429 without one, so app-facing limits send the
+ * sentence as `detail` instead of `message`.
+ */
+const limiter = ({ name, windowMinutes, max, key, message, failuresOnly = false, forApp = false }) =>
   rateLimit({
     windowMs: windowMinutes * 60 * 1000,
     limit: () => max * scale(),
@@ -38,9 +44,10 @@ const limiter = ({ name, windowMinutes, max, key, message, failuresOnly = false 
       const resetAt = req.rateLimit?.resetTime?.getTime?.() ?? Date.now() + windowMinutes * 60 * 1000;
       const retryAfterSeconds = Math.max(1, Math.ceil((resetAt - Date.now()) / 1000));
       res.set('Retry-After', String(retryAfterSeconds));
+      const text = `${message} Try again in ${minutesText(retryAfterSeconds)}.`;
       res.status(429).json({
         code: 'too_many_requests',
-        message: `${message} Try again in ${minutesText(retryAfterSeconds)}.`,
+        ...(forApp ? { detail: text } : { message: text }),
         retryAfterSeconds,
       });
     },
@@ -48,13 +55,13 @@ const limiter = ({ name, windowMinutes, max, key, message, failuresOnly = false 
 
 /** OTP send and verify: per address. */
 export const otpIpLimiter = limiter({
-  name: 'otp-ip', windowMinutes: 10, max: 20, key: byIp,
+  name: 'otp-ip', windowMinutes: 10, max: 20, key: byIp, forApp: true,
   message: 'Too many OTP requests from this network.',
 });
 
 /** OTP send: per phone number, so one number can't be flooded with SMS. */
 export const otpPhoneLimiter = limiter({
-  name: 'otp-phone', windowMinutes: 15, max: 5,
+  name: 'otp-phone', windowMinutes: 15, max: 5, forApp: true,
   // The normalised number, so "+91 …", "0…" and spaced forms share one count.
   key: (req) => normalizeIndianMobile(req.body?.phone) || phoneDigits(req.body?.phone) || byIp(req),
   message: 'Too many OTPs sent to this number.',
@@ -62,7 +69,7 @@ export const otpPhoneLimiter = limiter({
 
 /** Sign-up: per address. */
 export const registerLimiter = limiter({
-  name: 'register', windowMinutes: 60, max: 10, key: byIp,
+  name: 'register', windowMinutes: 60, max: 10, key: byIp, forApp: true,
   message: 'Too many sign-ups from this network.',
 });
 
@@ -85,7 +92,7 @@ export const adminLoginIpLimiter = limiter({
 
 /** Payment orders: per signed-in user (mount after authenticate). */
 export const orderLimiter = limiter({
-  name: 'order', windowMinutes: 10, max: 20,
+  name: 'order', windowMinutes: 10, max: 20, forApp: true,
   key: (req) => (req.userId ? String(req.userId) : byIp(req)),
   message: 'Too many payment attempts.',
 });

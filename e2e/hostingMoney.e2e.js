@@ -1796,6 +1796,8 @@ test('OTP: one number gets at most 5 SMS per 15 minutes, whatever way it is writ
   const r = await callFrom('192.0.2.99', 'POST', '/auth/otp', { phone: '+919876501234' });
   assert.equal(r.status, 429, 'the 6th, from a different address and format, is refused');
   assert.equal(r.body.code, 'too_many_requests');
+  assert.equal(r.body.message, undefined, 'no English message, so the app shows its own translated text');
+  assert.match(r.body.detail, /Try again in/);
   assert.equal(smsSent.length - before, 5);
 });
 
