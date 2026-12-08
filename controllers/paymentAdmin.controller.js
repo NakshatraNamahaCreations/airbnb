@@ -289,6 +289,7 @@ const personOf = (u) => (u && typeof u === 'object' ? {
 const PERSON_FIELDS = 'name email phone deletedPhone deletedEmail status profileImage createdAt';
 const HISTORY_LABEL = {
   'payment.refund': 'Refunded the payer',
+  'payment.refund_outside': 'Paid a failed refund outside Razorpay',
   'booking.cancel': 'Cancelled the booking',
 };
 
@@ -388,6 +389,7 @@ const getPaymentAdmin = async (req, res) => {
               createdAt: r.createdAt || null,
               failedAt: r.failedAt || null,
               bearer: r.bearer || null,
+              reference: r.reference || null, // paid_outside: bank transfer reference
               by: r.processedByAdminId ? { kind: 'admin', email: a?.email || null } : { kind: 'system', email: null },
             };
           }),
@@ -452,6 +454,8 @@ const getPaymentAdmin = async (req, res) => {
           reason: h.payload?.reason || null,
           detail: h.action === 'payment.refund' && typeof h.payload?.amount === 'number'
             ? `₹${(h.payload.amount / 100).toLocaleString('en-IN')}${h.payload.bearer ? `, paid for by the ${h.payload.bearer}` : ''}`
+            : h.action === 'payment.refund_outside' && typeof h.payload?.amount === 'number'
+              ? `₹${(h.payload.amount / 100).toLocaleString('en-IN')}, reference ${h.payload.reference || '—'}`
             : h.action === 'booking.cancel' && typeof h.payload?.refundPaise === 'number'
               ? `₹${(h.payload.refundPaise / 100).toLocaleString('en-IN')} refunded`
               : null,

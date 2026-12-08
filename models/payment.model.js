@@ -20,7 +20,8 @@ const paymentSchema = new mongoose.Schema({
     refundId: String,         // null when Razorpay refused to start it
     amount: Number,
     reason: String,
-    status: String,           // Razorpay's: pending / processed / failed (or 'initiated')
+    status: String,           // Razorpay's: pending / processed / failed (or 'initiated'); 'paid_outside' when the team paid it another way
+    reference: String,        // paid_outside: the bank transfer reference
     bearer: { type: String, enum: ['host', 'platform'] }, // admin refunds of a booking
     createdAt: { type: Date, default: Date.now },
     failedAt: Date,

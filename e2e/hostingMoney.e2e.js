@@ -1708,6 +1708,60 @@ test('a refund on a plan payment that fails stays owed; sending it again adds no
   assert.deepEqual([sub.status, sub.refundedPaise, (sub.creditNotes || []).length], [sub0.status, sub0.refundedPaise, notes]);
 });
 
+test('a failed refund paid outside Razorpay: no longer owed or refundable, flags clear, audited; booking and plan', async () => {
+  // A cancelled booking whose refund failed.
+  const { order, paid } = await paidBooking();
+  assert.equal((await call('POST', `/admin/bookings/${order.bookingId}/cancel`, adminToken, { reason: 'host unavailable' })).status, 200);
+  const refund = gateway.refunds.at(-1);
+  refund.status = 'failed';
+  await sendSignedWebhook({ event: 'refund.failed', created_at: 60, payload: { refund: { entity: { ...refund } } } }, 'evt_outside_failed');
+  let p = await PaymentModel.findOne({ razorpayPaymentId: paid.razorpayPaymentId }).lean();
+  const owed = p.refundOwedPaise;
+  assert.ok(owed > 0);
+  const before = await Booking.findById(order.bookingId).lean();
+  const earningsBefore = await earningState(order.bookingId);
+
+  const path = `/admin/payments/${p._id}/refund-owed/paid-outside`;
+  const sup = await Admin.findOne({ role: 'support' });
+  const supToken = jwt.sign({ userId: sup._id, userRoles: 'admin', email: sup.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
+  assert.equal((await call('POST', path, supToken, { reference: 'UTR9', reason: 'bank transfer' })).status, 403);
+  assert.equal((await call('POST', path, adminToken, { reason: 'bank transfer' })).body.code, 'reference_required');
+  assert.equal((await call('POST', path, adminToken, { reference: 'UTR9' })).body.code, 'reason_required');
+  let r = await call('POST', path, adminToken, { reference: 'UTR9', reason: 'card closed; paid by bank transfer', amount: owed + 1 });
+  assert.deepEqual([r.status, r.body.code, r.body.owedPaise], [409, 'nothing_owed', owed]);
+
+  r = await call('POST', path, adminToken, { reference: 'UTR9', reason: 'card closed; paid by bank transfer' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  p = await PaymentModel.findById(p._id).lean();
+  assert.deepEqual([p.refundOwedPaise, p.refundedAmount], [0, owed]);
+  const b = await Booking.findById(order.bookingId).lean();
+  assert.deepEqual([b.refundStatus, b.refundOwedPaise, b.refundAmountPaise], ['processed', 0, before.refundAmountPaise]);
+  assert.equal(b.invoices.creditNotes.length, before.invoices.creditNotes.length);
+  assert.deepEqual(await earningState(order.bookingId), earningsBefore);
+
+  // Nothing left to refund for it, and nothing flagged.
+  const det = (await call('GET', `/admin/payments/${p._id}`, adminToken)).body.data;
+  assert.equal(det.refund.owedPaise, 0);
+  assert.equal(det.refund.refundablePaise, p.amount - owed);
+  const outside = det.payment.refunds.find((x) => x.status === 'paid_outside');
+  assert.deepEqual([outside.reference, outside.by.kind], ['UTR9', 'admin']);
+  assert.ok(det.history.some((h) => h.action === 'payment.refund_outside' && h.detail.includes('UTR9')));
+  const bd = (await call('GET', `/admin/bookings/${order.bookingId}`, adminToken)).body.data;
+  assert.equal(bd.refundNeedsAttention, false);
+  assert.equal((await call('POST', path, adminToken, { reference: 'UTR10', reason: 'again' })).status, 409);
+
+  // A plan payment.
+  const plan = await PaymentModel.findOne({ 'meta.kind': 'subscription', status: { $in: ['captured', 'partially_refunded'] } }).lean();
+  assert.equal((await call('POST', `/admin/payments/${plan._id}/refund`, adminToken, { amount: 200, reason: 'goodwill' })).status, 200);
+  const planRefund = gateway.refunds.at(-1);
+  planRefund.status = 'failed';
+  await sendSignedWebhook({ event: 'refund.failed', created_at: 61, payload: { refund: { entity: { ...planRefund } } } }, 'evt_outside_plan_failed');
+  assert.equal((await PaymentModel.findById(plan._id).lean()).refundOwedPaise, 200);
+  r = await call('POST', `/admin/payments/${plan._id}/refund-owed/paid-outside`, adminToken, { reference: 'UTR11', reason: 'paid by bank transfer' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await PaymentModel.findById(plan._id).lean()).refundOwedPaise, 0);
+});
+
 test('a listing with bookings can\'t be deleted, by its host or an admin; one with only unpaid checkouts can', async () => {
   // The main listing has paid bookings.
   let r = await call('DELETE', `/listings/me/${listingId}`, hostToken);

@@ -296,6 +296,7 @@ const CANCEL_UNPAID = ['pending_payment', 'pending'];
 const HISTORY_LABEL = {
   'booking.cancel': 'Cancelled the booking',
   'payment.refund': 'Refunded the guest',
+  'payment.refund_outside': 'Paid a failed refund outside Razorpay',
 };
 const REFUND_MODE_LABEL = { full: 'full refund', policy: 'refund as per policy', none: 'no refund' };
 
@@ -501,7 +502,9 @@ const getBookingAdmin = async (req, res) => {
             ? `${REFUND_MODE_LABEL[h.payload?.refundMode] || 'refund'}${typeof h.payload?.refundPaise === 'number' ? `: ₹${(h.payload.refundPaise / 100).toLocaleString('en-IN')}` : ''}`
             : h.action === 'payment.refund' && typeof h.payload?.amount === 'number'
               ? `₹${(h.payload.amount / 100).toLocaleString('en-IN')}${h.payload.bearer ? `, paid for by the ${h.payload.bearer}` : ''}`
-              : null,
+              : h.action === 'payment.refund_outside' && typeof h.payload?.amount === 'number'
+                ? `₹${(h.payload.amount / 100).toLocaleString('en-IN')}, reference ${h.payload.reference || '—'}`
+                : null,
         })) : null,
       },
     });

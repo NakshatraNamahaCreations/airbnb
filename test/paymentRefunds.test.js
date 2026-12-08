@@ -93,6 +93,33 @@ test('a refund Razorpay refused to start is owed like a failed one', async () =>
   assert.deepEqual([p.refundedAmount, p.refundOwedPaise, p.status], [100000, 0, 'refunded']);
 });
 
+test('an owed refund paid outside Razorpay counts as returned, once, and never above what is owed', async () => {
+  await refunds.applyRefund({ razorpayPaymentId: PAY, refundId: 'rfnd_1', amountPaise: 30000, status: 'pending', at: at(0) });
+  await refunds.applyRefund({ razorpayPaymentId: PAY, refundId: 'rfnd_1', status: 'failed', at: at(5) });
+
+  await assert.rejects(refunds.addOutsideRefund({ razorpayPaymentId: PAY, amountPaise: 30001, reference: 'UTR1', at: at(10) }), (e) => e.code === 'OVER_OWED' && e.owedPaise === 30000);
+  // Two admins record it at once: only one gets through.
+  const results = await Promise.allSettled([
+    refunds.addOutsideRefund({ razorpayPaymentId: PAY, reference: 'UTR1', reason: 'bank transfer', at: at(10) }),
+    refunds.addOutsideRefund({ razorpayPaymentId: PAY, reference: 'UTR2', reason: 'bank transfer', at: at(10) }),
+  ]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+  const p = await payment();
+  assert.deepEqual([p.refundedAmount, p.refundOwedPaise, p.status], [30000, 0, 'partially_refunded']);
+  assert.equal(p.refunds.filter((r) => r.status === refunds.OUTSIDE).length, 1);
+  assert.equal(refunds.bookingRefundStatus(p), 'processed');
+  assert.equal(refunds.intendedRefundPaise(p), 30000);
+});
+
+test('part of an owed refund paid outside leaves the rest owed', async () => {
+  await refunds.applyRefund({ razorpayPaymentId: PAY, refundId: 'rfnd_1', amountPaise: 30000, status: 'failed', at: at(0) });
+  const out = await refunds.addOutsideRefund({ razorpayPaymentId: PAY, amountPaise: 10000, reference: 'UTR1', at: at(5) });
+  assert.equal(out.paidPaise, 10000);
+  const p = await payment();
+  assert.deepEqual([p.refundedAmount, p.refundOwedPaise], [10000, 20000]);
+  assert.equal(refunds.bookingRefundStatus(p), 'failed');
+});
+
 test('a payment we have no record of is left alone', async () => {
   assert.equal(await refunds.applyRefund({ razorpayPaymentId: 'pay_unknown', refundId: 'r', amountPaise: 1, status: 'processed' }), null);
 });

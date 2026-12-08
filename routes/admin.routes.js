@@ -8,6 +8,7 @@ import {
   approveListing, rejectListing, pauseListing, activateListing,
   cancelBookingByAdmin,
   refundPayment,
+  markOwedRefundPaidOutside,
   dashboardOverview,
 } from '../controllers/admin.controller.js';
 import { listAdmins, adminsSummary, createAdmin, updateAdmin, deleteAdmin } from '../controllers/adminManage.controller.js';
@@ -132,6 +133,7 @@ router.get('/payments', listPayments);
 router.get('/payments/summary', paymentsSummary);
 router.get('/payments/:id', getPaymentAdmin);
 router.post('/payments/:id/refund', authorizeAdminRoles('super_admin', 'admin'), refundPayment);
+router.post('/payments/:id/refund-owed/paid-outside', authorizeAdminRoles('super_admin', 'admin'), markOwedRefundPaidOutside);
 
 /* feedbacks */
 router.get('/feedbacks/summary', feedbackSummary);

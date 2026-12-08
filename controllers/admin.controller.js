@@ -727,6 +727,60 @@ const refundPayment = async (req, res) => {
   }
 };
 
+/**
+ * POST /admin/payments/:id/refund-owed/paid-outside
+ * A refund that failed at Razorpay was paid to the payer another way (bank
+ * transfer). Records it as returned, up to what is owed, so it is no longer
+ * owed and can't also be refunded through Razorpay.
+ * Body: { reference (bank transfer reference), reason, amount? (paise; default: all that is owed) }
+ */
+const markOwedRefundPaidOutside = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isOid(id)) return res.status(400).json({ message: 'invalid id' });
+    const { amount, reason } = req.body || {};
+    const reference = typeof req.body?.reference === 'string' ? req.body.reference.trim() : '';
+    const why = typeof reason === 'string' ? reason.trim() : '';
+    if (!reference || reference.length > 100) return res.status(422).json({ code: 'reference_required', message: 'Enter the bank transfer reference (UTR)' });
+    if (why.length < 3 || why.length > 500) return res.status(422).json({ code: 'reason_required', message: 'Say how the payer was paid' });
+    if (amount !== undefined && amount !== null && !(Number.isInteger(amount) && amount > 0)) {
+      return res.status(422).json({ code: 'invalid_amount', message: 'amount must be a whole number of paise' });
+    }
+
+    const payment = await Payment.findById(id).lean();
+    if (!payment) return res.status(404).json({ message: 'payment not found' });
+    if (!payment.razorpayPaymentId) return res.status(422).json({ code: 'not_razorpay', message: 'Not a Razorpay payment' });
+
+    let out;
+    try {
+      out = await paymentRefunds.addOutsideRefund({
+        razorpayPaymentId: payment.razorpayPaymentId,
+        amountPaise: amount ?? undefined,
+        reference,
+        reason: why,
+        adminId: req.adminId,
+      });
+    } catch (err) {
+      if (err.code === 'OVER_OWED') {
+        return res.status(409).json({ code: 'nothing_owed', message: err.owedPaise > 0 ? `Only ₹${(err.owedPaise / 100).toLocaleString('en-IN')} is owed` : 'Nothing is owed on this payment', owedPaise: err.owedPaise });
+      }
+      throw err;
+    }
+
+    // Bring the booking (or plan) in line: the refund total doesn't change,
+    // so the host's share stays; the failed-refund flag clears.
+    if (payment.bookingId) await bookingLifecycle.resettleAfterRefund(payment.bookingId);
+    if (payment.meta?.kind === 'subscription' && payment.meta?.subscriptionId) {
+      await hostPlan.applyRefund({ subscriptionId: payment.meta.subscriptionId, totalRefundedPaise: paymentRefunds.intendedRefundPaise(out.payment) });
+    }
+
+    await writeAudit(req, { action: 'payment.refund_outside', target: { model: 'Payment', id }, payload: { amount: out.paidPaise, reference, reason: why } });
+    return res.status(200).json({ message: 'recorded', data: await Payment.findById(id) });
+  } catch (err) {
+    return serverError(req, res, err);
+  }
+};
+
 /* -------------------------------------------------------------------------- */
 /* FEEDBACKS                                                                  */
 /* -------------------------------------------------------------------------- */
@@ -835,7 +889,7 @@ export {
   // bookings
   cancelBookingByAdmin,
   // payments
-  refundPayment,
+  refundPayment, markOwedRefundPaidOutside,
   // feedbacks
   // kyc
   // audit + dashboard

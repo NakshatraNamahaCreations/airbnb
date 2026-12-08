@@ -37,7 +37,7 @@ export const CATEGORY_ACTIONS = {
     'listing.approve', 'listing.reject', 'listing.pause', 'listing.activate', 'commission.listing',
     'listing.create', 'listing.update', 'listing.delete',
   ],
-  money: ['booking.cancel', 'payment.refund', 'payout.create', 'payout.mark_paid', 'payout.cancel'],
+  money: ['booking.cancel', 'payment.refund', 'payment.refund_outside', 'payout.create', 'payout.mark_paid', 'payout.cancel'],
   data: ['host_tax_profile.reveal', 'kyc.view_documents', 'listing.view_property_proof', 'report.download', 'payout.export'],
   content: [
     'featured.create', 'featured.update', 'featured.delete', 'featured.reorder',

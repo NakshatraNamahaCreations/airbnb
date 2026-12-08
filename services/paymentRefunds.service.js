@@ -21,6 +21,8 @@
 import Payment from '../models/payment.model.js';
 
 const TAKEN = ['captured', 'partially_refunded', 'refunded'];
+/** Status of a refund the team paid outside Razorpay (no refund id). */
+const OUTSIDE = 'paid_outside';
 const MAX_TRIES = 8;
 
 const sum = (list) => list.reduce((s, r) => s + (Number(r.amount) || 0), 0);
@@ -151,6 +153,42 @@ const addUnsentRefund = async ({ razorpayPaymentId, amountPaise, reason, at = ne
   return out ? out.payment : null;
 };
 
+/**
+ * The team paid an owed refund back some other way (a bank transfer, say).
+ * Recorded as money returned, so it can't also be refunded through
+ * Razorpay, and it counts towards what was owed like a re-sent refund.
+ * Never more than is owed at the moment it is written.
+ *
+ * @returns {Promise<null|{ payment: object, paidPaise: number }>} null when
+ *   there's no payment; throws OVER_OWED when the amount is more than owed.
+ */
+const addOutsideRefund = async ({ razorpayPaymentId, amountPaise, reference, reason, adminId, at = new Date() }) => {
+  const out = await update(razorpayPaymentId, (draft, p) => {
+    const owed = derive({ ...p, ...draft }).refundOwedPaise;
+    const amount = amountPaise === undefined || amountPaise === null ? owed : Number(amountPaise);
+    if (!(amount > 0) || amount > owed) return { error: owed };
+    draft.refunds.push({
+      refundId: null,
+      amount,
+      reason: reason || '',
+      status: OUTSIDE,
+      reference,
+      createdAt: at,
+      ...(adminId ? { processedByAdminId: adminId } : {}),
+    });
+    draft.refundedAmount += amount;
+    return { paidPaise: amount };
+  });
+  if (!out) return null;
+  if (out.result.error !== undefined) {
+    const err = new Error(out.result.error > 0 ? `At most ${out.result.error} paise is owed` : 'Nothing is owed on this payment');
+    err.code = 'OVER_OWED';
+    err.owedPaise = out.result.error;
+    throw err;
+  }
+  return { payment: out.payment, paidPaise: out.result.paidPaise };
+};
+
 /** Razorpay's created_at (unix seconds) as a Date, or undefined. */
 const razorpayTime = (entity) => (Number(entity?.created_at) > 0 ? new Date(Number(entity.created_at) * 1000) : undefined);
 
@@ -160,9 +198,11 @@ const intendedRefundPaise = (payment) => (payment?.refundedAmount || 0) + (payme
 /** The booking's refundStatus, mirroring the payment's refunds. */
 const bookingRefundStatus = (payment) => {
   if ((payment?.refundOwedPaise || 0) > 0) return 'failed';
-  const sent = (payment?.refunds || []).filter((r) => r.status !== 'failed' && r.refundId);
+  const sent = (payment?.refunds || []).filter((r) => r.status !== 'failed' && (r.refundId || r.status === OUTSIDE));
   if (!sent.length) return null;
-  return sent.reduce((a, b) => (time(b.createdAt) >= time(a.createdAt) ? b : a)).status || 'initiated';
+  const latest = sent.reduce((a, b) => (time(b.createdAt) >= time(a.createdAt) ? b : a));
+  // Paid outside Razorpay: the money has reached the guest.
+  return latest.status === OUTSIDE ? 'processed' : latest.status || 'initiated';
 };
 
 /** The latest refund with an id (for Booking.razorpayRefundId). */
@@ -176,6 +216,8 @@ export default {
   derive,
   applyRefund,
   addUnsentRefund,
+  addOutsideRefund,
+  OUTSIDE,
   razorpayTime,
   intendedRefundPaise,
   bookingRefundStatus,
