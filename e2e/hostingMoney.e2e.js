@@ -2283,3 +2283,74 @@ test('admin management: no changing your own role or status, no duplicate emails
   r = await asAdmin(ip, 'GET', `/admin/audit-logs?targetId=${newId}`, me);
   assert.ok(r.body.data.length >= 3 && r.body.data.every((e) => e.targetLabel));
 });
+
+/* --------------------------- cancellation policies --------------------------- */
+
+test('cancellation policies: admin edits the rules and refund check-in time; quotes, orders and the listing show them; bookings keep theirs', async () => {
+  const { default: PlatformSettings } = await import('../models/platformSettings.model.js');
+  const { default: settingsService } = await import('../services/settings.service.js');
+  // Settings saved before this existed (as on the live server) have no cancellation section.
+  await PlatformSettings.collection.updateOne({ key: 'platform' }, { $unset: { cancellation: '' } });
+  settingsService.clearCache();
+
+  let s = (await call('GET', '/admin/settings', adminToken)).body.data.settings.cancellation;
+  assert.equal(s.checkInTimeIst, '12:00');
+  assert.deepEqual(s.policies.strict, [{ hoursBefore: 168, refundPct: 50 }, { hoursBefore: 0, refundPct: 0 }]);
+  let pub = await call('GET', '/cancellation-policies');
+  assert.equal(pub.status, 200);
+  assert.deepEqual(pub.body.data.policies.map((p) => p.id), ['flexible', 'moderate', 'strict']);
+
+  // The listing is 'strict'. A booking made now keeps today's terms.
+  const day = nextFreeDay; nextFreeDay += 2;
+  const stay = { listingId, checkInDate: ymd(day), checkOutDate: ymd(day + 1), guests: { adults: 1 } };
+  const before = await call('POST', '/bookings/quote', guestToken, stay);
+  assert.equal(before.status, 200, JSON.stringify(before.body));
+  const checkInAt = new Date(`${ymd(day)}T06:30:00.000Z`).toISOString(); // 12:00 India time
+  assert.equal(new Date(before.body.cancellation.checkInAt).toISOString(), checkInAt);
+  assert.deepEqual(before.body.cancellation.deadlines.map((d) => [new Date(d.until).toISOString(), d.refundPct]), [
+    [new Date(Date.parse(checkInAt) - 168 * 3600e3).toISOString(), 50],
+  ]);
+  const order = await call('POST', '/bookings/order', guestToken, stay);
+  assert.equal(order.status, 201, JSON.stringify(order.body));
+  assert.deepEqual(order.body.cancellation.rules, s.policies.strict);
+  const v = await call('POST', '/bookings/verify', guestToken, { bookingId: order.body.bookingId, ...gateway.pay(order.body.orderId) });
+  assert.equal(v.status, 200);
+
+  // Only super admins change them, and nonsense is refused.
+  const sup = await Admin.findOne({ role: 'support' });
+  const supToken = jwt.sign({ userId: sup._id, userRoles: 'admin', email: sup.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
+  assert.equal((await call('PATCH', '/admin/settings', supToken, { cancellation: { checkInTimeIst: '10:00' } })).status, 403);
+  for (const bad of [
+    { checkInTimeIst: '25:00' },
+    { policies: { lenient: [{ hoursBefore: 0, refundPct: 100 }] } },
+    { policies: { strict: [{ hoursBefore: 24, refundPct: 20 }, { hoursBefore: 168, refundPct: 10 }] } },
+  ]) {
+    const r = await call('PATCH', '/admin/settings', adminToken, { cancellation: bad });
+    assert.equal(r.status, 422, JSON.stringify(bad));
+  }
+
+  // A super admin makes strict more generous and moves the time to 14:00.
+  const r = await call('PATCH', '/admin/settings', adminToken, { cancellation: { checkInTimeIst: '14:00', policies: { strict: [{ hoursBefore: 0, refundPct: 0 }, { hoursBefore: 72, refundPct: 100 }] } } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  s = r.body.data.settings.cancellation;
+  assert.deepEqual([s.checkInTimeIst, s.policies.strict], ['14:00', [{ hoursBefore: 72, refundPct: 100 }, { hoursBefore: 0, refundPct: 0 }]]);
+  assert.equal((await call('GET', '/admin/audit-logs?action=settings.update&limit=1', adminToken)).body.data[0].payload.changed['cancellation.checkInTimeIst'], '14:00');
+  pub = await call('GET', '/cancellation-policies');
+  assert.deepEqual(pub.body.data.policies.find((p) => p.id === 'strict').rules, s.policies.strict);
+  const listing = (await call('GET', `/listings/${listingId}`, guestToken)).body.data;
+  assert.deepEqual(listing.cancellationTerms, { policy: 'strict', checkInTimeIst: '14:00', rules: s.policies.strict });
+  const after = await call('POST', '/bookings/quote', guestToken, { ...stay, checkInDate: ymd(day + 2), checkOutDate: ymd(day + 3) });
+  assert.equal(new Date(after.body.cancellation.checkInAt).toISOString(), new Date(`${ymd(day + 2)}T08:30:00.000Z`).toISOString());
+  assert.deepEqual(after.body.cancellation.deadlines.map((d) => d.refundPct), [100]);
+
+  // The booking made earlier keeps its own terms.
+  const mine = (await call('GET', `/bookings/${order.body.bookingId}`, guestToken)).body.data;
+  assert.deepEqual([mine.cancellation.checkInTimeIst, mine.cancellation.rules], ['12:00', [{ hoursBefore: 168, refundPct: 50 }, { hoursBefore: 0, refundPct: 0 }]]);
+  assert.equal(mine.cancellationTerms, undefined);
+  const preview = (await call('GET', `/bookings/${order.body.bookingId}/cancel-preview`, guestToken)).body;
+  assert.deepEqual(preview.cancellation.rules, mine.cancellation.rules);
+
+  // Back to the built-in rules for anything after this test.
+  await PlatformSettings.collection.updateOne({ key: 'platform' }, { $unset: { cancellation: '' } });
+  settingsService.clearCache();
+});

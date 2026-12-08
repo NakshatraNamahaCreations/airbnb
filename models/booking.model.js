@@ -100,6 +100,14 @@ const bookingSchema = new mongoose.Schema({
 
   // policy snapshot at booking time (so future listing edits don't change refund math)
   cancellationPolicy: { type: String, enum: ['flexible', 'moderate', 'strict'], default: 'moderate' },
+  // The policy's rules and refund check-in time when the booking was ordered
+  // (services/refundPolicy.service.js). Older bookings have none and use the
+  // built-in rules from midnight UTC.
+  cancellationTerms: {
+    policy:         { type: String },
+    checkInTimeIst: { type: String },
+    rules:          { type: [{ hoursBefore: Number, refundPct: Number, _id: false }], default: undefined },
+  },
 
   // lifecycle timestamps
   confirmedAt:  { type: Date },

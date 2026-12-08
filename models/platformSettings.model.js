@@ -7,6 +7,11 @@ import mongoose from 'mongoose';
  *
  * Money is in paise (integer). Percentages are plain numbers (18 = 18%).
  */
+const cancellationRuleSchema = new mongoose.Schema({
+  hoursBefore: { type: Number, required: true, min: 0 },
+  refundPct:   { type: Number, required: true, min: 0, max: 100 },
+}, { _id: false });
+
 const staySlabSchema = new mongoose.Schema({
   // Nightly room price up to and including this amount uses `ratePct`.
   // null on the last slab = no upper limit.
@@ -75,6 +80,21 @@ const platformSettingsSchema = new mongoose.Schema({
   payout: {
     delayHoursAfterCheckIn: { type: Number, default: 24 },
     checkInTimeIst:         { type: String, default: '12:00' }, // HH:mm, India time
+  },
+
+  // Cancellation policies (services/refundPolicy.service.js). Each rule:
+  // cancel at least `hoursBefore` hours before check-in to get `refundPct` %
+  // back. Unset policies use the built-in rules. Bookings keep a copy of the
+  // terms they were made under.
+  cancellation: {
+    // Refund deadlines count back from this time on the check-in day (India
+    // time). Separate from payout.checkInTimeIst.
+    checkInTimeIst: { type: String, default: '12:00' },
+    policies: {
+      flexible: { type: [cancellationRuleSchema], default: undefined },
+      moderate: { type: [cancellationRuleSchema], default: undefined },
+      strict:   { type: [cancellationRuleSchema], default: undefined },
+    },
   },
 
   // The company's own details, printed on invoices.

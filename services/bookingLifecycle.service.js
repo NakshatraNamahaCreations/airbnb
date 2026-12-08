@@ -403,7 +403,7 @@ const resettleLocked = async (bookingId, { platformBornePaise = 0 } = {}) => {
 /** What a cancellation would refund right now, without changing anything. */
 const previewRefund = (booking, { refundMode = 'policy', at = new Date() } = {}) => {
   const policy = refundPolicyService.computeRefund({
-    policy: booking.cancellationPolicy,
+    terms: refundPolicyService.termsOfBooking(booking),
     checkInDate: booking.checkInDate,
     cancelledAt: at,
     subtotalPaise: booking.subtotalPaise || 0,

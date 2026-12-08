@@ -8,6 +8,7 @@ import Subscription from '../models/subscription.model.js';
 import settingsService from '../services/settings.service.js';
 import hostPlan from '../services/hostPlan.service.js';
 import hostPlanOptions from '../services/hostPlanOptions.js';
+import refundPolicy from '../services/refundPolicy.service.js';
 import { writeAudit } from '../utils/auditLogger.js';
 import { serverError } from '../utils/serverError.js';
 
@@ -54,7 +55,8 @@ const withPlans = async (settings) => {
       bought: holders?.bought || 0,
       givenOnly: (holders?.total || 0) - (holders?.bought || 0),
     },
-    settings: { ...settings, hostPlan: { ...settings.hostPlan, plans } },
+    // Cancellation rules in force (built-in ones until an admin saves their own).
+    settings: { ...settings, hostPlan: { ...settings.hostPlan, plans }, cancellation: refundPolicy.currentPolicies(settings) },
     hostPlanQuote: hostPlan.quote(settings),
     hostPlanQuotes: hostPlan.quotes(settings, { includeOffSale: true })
       .map((q) => ({ ...q, activeHosts: byId.get(q.planId) || 0 })),

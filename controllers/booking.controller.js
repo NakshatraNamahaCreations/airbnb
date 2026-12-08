@@ -16,6 +16,7 @@ import availability from '../services/availability.service.js';
 import listingVisibility from '../services/listingVisibility.service.js';
 import pricingService from '../services/pricing.service.js';
 import settingsService from '../services/settings.service.js';
+import refundPolicy from '../services/refundPolicy.service.js';
 import User from '../models/user.model.js';
 import taxIds from '../utils/taxIds.js';
 
@@ -73,6 +74,23 @@ const priceStay = async (listing, nights) => {
   return { ...quote, taxSnapshot };
 };
 
+/**
+ * What a guest is shown about cancelling: the policy's rules and, for this
+ * stay, the deadlines (cancel at or before `until` to get `refundPct` % back;
+ * after the last one, nothing). Times are exact instants; show them in India
+ * time.
+ */
+const cancellationView = (terms, checkInDate) => {
+  const { checkInAt, deadlines } = refundPolicy.deadlines(terms, checkInDate);
+  return {
+    policy: terms.policy,
+    checkInTimeIst: terms.checkInTimeIst || null,
+    checkInAt,
+    rules: terms.rules.map((r) => ({ hoursBefore: r.hoursBefore, refundPct: r.refundPct })),
+    deadlines: deadlines.map((d) => ({ until: d.until, refundPct: d.refundPct })),
+  };
+};
+
 /** What the guest is shown (the host's share and commission are not). */
 const guestBreakdown = (p) => ({
   nights: p.nights,
@@ -106,6 +124,8 @@ const forGuest = (booking) => {
       amountPaise: p.guestTotalPaise,
     };
   }
+  if (b.checkInDate) b.cancellation = cancellationView(refundPolicy.termsOfBooking(b), b.checkInDate);
+  delete b.cancellationTerms;
   if (b.invoices) {
     b.invoices = {
       stay: b.invoices.stay || null,
@@ -197,7 +217,13 @@ const quoteBooking = asyncHandler(async (req, res) => {
     checkOutDate: co.toDate(),
   }));
   const p = await priceStay(listing, nights); // guestBreakdown shows only the guest's lines
-  return res.status(200).json({ available, currency: CURRENCY, breakdown: guestBreakdown(p) });
+  const terms = refundPolicy.termsFor(listing.cancellationPolicy, await settingsService.get());
+  return res.status(200).json({
+    available,
+    currency: CURRENCY,
+    breakdown: guestBreakdown(p),
+    cancellation: cancellationView(terms, ci.toDate()),
+  });
 });
 
 /* -------------------------------------------------------------------------- */
@@ -226,6 +252,8 @@ const createBookingOrder = asyncHandler(async (req, res) => {
   const { taxSnapshot, ...pricing } = await priceStay(listing, nights);
   const shown = guestBreakdown(pricing);
   const amountPaise = shown.amountPaise;
+  // The cancellation terms are fixed on the booking, like the price.
+  const cancellationTerms = refundPolicy.termsFor(listing.cancellationPolicy, await settingsService.get());
 
   // Create the pending booking first so we can use its _id as the receipt.
   const booking = await Booking.create({
@@ -244,7 +272,8 @@ const createBookingOrder = asyncHandler(async (req, res) => {
     pricing,
     taxSnapshot,
     currency: CURRENCY,
-    cancellationPolicy: listing.cancellationPolicy || DEFAULT_CANCELLATION_POLICY,
+    cancellationPolicy: cancellationTerms.policy || DEFAULT_CANCELLATION_POLICY,
+    cancellationTerms,
     expiresAt: new Date(Date.now() + BOOKING_PAYMENT_TTL_MIN * 60 * 1000),
   });
 
@@ -277,6 +306,8 @@ const createBookingOrder = asyncHandler(async (req, res) => {
     amount: amountPaise,
     currency: CURRENCY,
     breakdown: shown,
+    // The terms actually stored (they may have changed since the quote).
+    cancellation: cancellationView(refundPolicy.termsOfBooking(booking), booking.checkInDate),
     expiresAt: booking.expiresAt,
   });
 });
@@ -444,6 +475,7 @@ const cancelPreview = asyncHandler(async (req, res) => {
     refundCurrency: booking.currency,
     refundEstimatedDays: '5 to 7 business days',
     breakdown: { ...policy, totalRefundPaise: refundPaise },
+    cancellation: cancellationView(refundPolicy.termsOfBooking(booking), booking.checkInDate),
   });
 });
 

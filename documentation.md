@@ -237,7 +237,8 @@ All paths under `/api/v1`. Auth column:
 | GET | `/listings/nearby` | user | `$geoNear` |
 | POST | `/listings/search` | user | Geo search with filters |
 | GET | `/listings/recently-viewed` | user | Recently viewed |
-| GET | `/listings/:id` | user | Detail + blockedDates + feedback summary + top reviews |
+| GET | `/listings/:id` | user | Detail + blockedDates + feedback summary + top reviews + `cancellationTerms` {policy, checkInTimeIst, rules} for a booking made now |
+| GET | `/cancellation-policies` | public | `{ checkInTimeIst, policies: [{ id: flexible\|moderate\|strict, rules: [{ hoursBefore, refundPct }] }] }`, the terms a booking made now gets (for the host's policy picker) |
 
 ### 5.4 Bookings — [routes/booking.routes.js](routes/booking.routes.js)
 | Method | Path | Auth | Purpose |
@@ -337,7 +338,7 @@ The old guest Premium plan (`premium_monthly`) is no longer sold; existing buyer
 | GET | `/hosts/me/bookings?scope=upcoming\|past` | host | Confirmed bookings at the host's listings with what they earn from each |
 | GET | `/hosts/me/earnings` | host | Due / upcoming / in payout / paid totals, lines, payouts |
 | POST | `/uploads/me/property-proof` | user | Private upload for a property document (key saved as `propertyProofKey` on the listing) |
-| POST | `/bookings/quote` | user | Exact price before ordering (room, GST, total) |
+| POST | `/bookings/quote` | user | Exact price before ordering (room, GST, total) and `cancellation` {policy, checkInTimeIst, checkInAt, rules, deadlines: [{ until, refundPct }]}: cancel at or before `until` to get `refundPct` % back, most generous first; after the last, nothing. `/bookings/order`, `GET /bookings/:id` and the cancel preview return the same `cancellation`, from the terms stored on the booking |
 | GET | `/invoices/link?kind=host_plan\|stay\|commission\|credit_note&id=&number=` | user | 15-minute link to one of the user's invoices |
 | GET | `/invoices/view?t=` | link token | The printable invoice page |
 
@@ -538,11 +539,12 @@ If you run multiple API instances, set `EXPIRY_JOB_DISABLED=true` everywhere and
 ### Money & policy constants
 - Prices, commission and tax rates now come from platform settings (section 7b). `BOOKING_TAX_PERCENT` and `SERVICE_FEE_PAISE` are no longer read; guests pay no service fee.
 - Booking TTL: 15 min in `pending_payment` before auto-expiry.
-- Cancellation policies (Airbnb-style defaults, override in `constants/payment.js`):
+- Cancellation policies ([services/refundPolicy.service.js](services/refundPolicy.service.js)). Hosts pick one of three per listing; a super admin edits each one's rules and the **refund check-in time** in Platform settings (`cancellation.checkInTimeIst`, India time, default 12:00; separate from the payout check-in time). A rule: cancel at least `hoursBefore` hours before check-in to get `refundPct` % of the room price and its GST back; nothing after check-in. Unsaved policies use the built-in rules (`constants/payment.js`):
   - **Flexible** — full refund ≥24h before; otherwise 0%.
   - **Moderate** — full ≥5d; 50% ≥1d; 0% under 1d.
   - **Strict** — 50% ≥7d; 0% under 7d.
-- Tax refunded proportional to the refunded subtotal.
+- Each booking keeps the terms it was ordered under (`Booking.cancellationTerms`: policy, checkInTimeIst, rules), so later edits never change it. Bookings made before this use the built-in rules counted from midnight UTC of the check-in day (5:30 am India time), as before.
+- Rules an admin saves: 1 to 6 per policy, whole hours 0–8760 and whole percentages, no two with the same hours, and the refund never rising nearer check-in (else 422).
 
 ## 7b. Hosting money: plan, commission, tax, payouts
 

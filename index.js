@@ -27,6 +27,7 @@ import subscriptionRoutes from "./routes/subscription.routes.js";
 import webhookRoutes from "./routes/webhook.routes.js";
 import hostRoutes from "./routes/host.routes.js";
 import invoiceRoutes from "./routes/invoice.routes.js";
+import cancellationPolicyRoutes from "./routes/cancellationPolicy.routes.js";
 import expiryJob from "./services/expiryJob.service.js";
 import availability from "./services/availability.service.js";
 
@@ -131,6 +132,7 @@ app.use("/api/v1/ipv-verifications", ipvRoutes);
 app.use("/api/v1/subscriptions", subscriptionRoutes);
 app.use("/api/v1/hosts", hostRoutes);
 app.use("/api/v1/invoices", invoiceRoutes);
+app.use("/api/v1/cancellation-policies", cancellationPolicyRoutes);
 
 app.get("/", (req, res) => {
   return res.status(200).json({ message: "Hello from air-bnb clone v1" });

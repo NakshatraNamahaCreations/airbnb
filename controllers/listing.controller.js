@@ -1,5 +1,6 @@
 import asyncHandler from '../middlewares/asyncHandler.js';
 import settingsService from '../services/settings.service.js';
+import refundPolicy from '../services/refundPolicy.service.js';
 import pricingService from '../services/pricing.service.js';
 import listingVisibility from '../services/listingVisibility.service.js';
 import availability from '../services/availability.service.js';
@@ -670,6 +671,8 @@ const getListing = asyncHandler(async(req, res) => {
       blockedDates,
       feedbackSummary, // { avgRating, totalRatings, totalReviews }
       topReviews,
+      // This listing's cancellation policy as it applies to a booking made now.
+      cancellationTerms: refundPolicy.termsFor(fullListing.cancellationPolicy, await settingsService.get()),
     },
   });
 });

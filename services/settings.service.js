@@ -4,6 +4,7 @@ import PlatformSettings from '../models/platformSettings.model.js';
 import hostPlanOptions from './hostPlanOptions.js';
 import { ValidationError } from '../utils/error.js';
 import fieldCrypto from '../utils/fieldCrypto.js';
+import refundPolicy from './refundPolicy.service.js';
 
 const KEY = 'platform';
 const CACHE_MS = 30 * 1000;
@@ -114,7 +115,27 @@ const validatePlans = (plans, current) => {
  */
 const validatePatch = (patch = {}, current) => {
   const set = {};
-  const { hostPlan, commission, tax, payout, business } = patch;
+  const { hostPlan, commission, tax, payout, business, cancellation } = patch;
+
+  if (cancellation) {
+    if (cancellation.checkInTimeIst !== undefined) {
+      const t = str(cancellation.checkInTimeIst, 'Refund check-in time', 5);
+      if (!TIME_RE.test(t)) fail('Refund check-in time must be HH:mm');
+      set['cancellation.checkInTimeIst'] = t;
+    }
+    if (cancellation.policies !== undefined) {
+      const policies = cancellation.policies;
+      if (!policies || typeof policies !== 'object' || Array.isArray(policies)) fail('Cancellation policies must be an object');
+      for (const key of Object.keys(policies)) {
+        if (!refundPolicy.POLICY_IDS.includes(key)) fail(`Unknown cancellation policy: ${key}`);
+        try {
+          set[`cancellation.policies.${key}`] = refundPolicy.validateRules(policies[key], `${key[0].toUpperCase()}${key.slice(1)} policy`);
+        } catch (err) {
+          fail(err.message);
+        }
+      }
+    }
+  }
 
   if (hostPlan) {
     if (hostPlan.plans !== undefined) {
