@@ -405,4 +405,4 @@ const kycQueueSummary = async (req, res) => {
   }
 };
 
-export { listKycQueue, kycQueueSummary };
+export { listKycQueue, kycQueueSummary, queueRules as kycQueueRules };

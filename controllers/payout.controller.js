@@ -107,6 +107,29 @@ const listUpcoming = async (req, res) => {
 };
 
 /**
+ * Hosts with money due now: ready (a verified bank account), blocked (not
+ * verified) or owing back (refunds outweigh earnings). Same rule as the
+ * list's Create payout button (createPayout pays deleted or suspended hosts
+ * too: they are still owed).
+ */
+const splitDue = (due, byId) => {
+  let ready = 0; let readyPaise = 0; let blocked = 0; let owing = 0;
+  for (const r of due) {
+    if (r.sum <= 0) { owing += 1; continue; }
+    const info = hostInfo(byId.get(String(r._id)), r._id);
+    if (info.bank?.verified) { ready += 1; readyPaise += r.sum; } else blocked += 1;
+  }
+  return { ready, readyPaise, blocked, owing };
+};
+
+/** For the admin bell: hosts ready to be paid now, and payouts waiting for their transfer. */
+const payoutCounts = async (now = new Date()) => {
+  const [due, pending] = await Promise.all([byHost(dueRule(now)), Payout.countDocuments({ status: 'pending' })]);
+  const byId = await hostsById(due.map((r) => r._id));
+  return { ready: splitDue(due, byId).ready, pending };
+};
+
+/**
  * GET /admin/payouts/summary — for the page header and tab counts:
  * due now (ready or blocked), coming up, waiting for a bank transfer, and paid.
  */
@@ -125,13 +148,7 @@ const payoutsSummary = async (req, res) => {
     ]);
     const byId = await hostsById([...due.map((r) => r._id), ...pending.map((p) => p.hostId)]);
 
-    let ready = 0; let readyPaise = 0; let blocked = 0; let owing = 0;
-    for (const r of due) {
-      if (r.sum <= 0) { owing += 1; continue; }
-      const info = hostInfo(byId.get(String(r._id)), r._id);
-      // Same rule as the list's Create payout button (createPayout pays deleted or suspended hosts too: they are still owed).
-      if (info.bank?.verified) { ready += 1; readyPaise += r.sum; } else blocked += 1;
-    }
+    const { ready, readyPaise, blocked, owing } = splitDue(due, byId);
     const status = Object.fromEntries((payoutRows[0]?.byStatus || []).map((s) => [s._id, s]));
     const nextUpcoming = upcoming.reduce((m, r) => (!m || r.first < m ? r.first : m), null);
     // The export pays into the account the payout was made for; a changed account is skipped.
@@ -490,4 +507,5 @@ export {
   adminHostEarnings,
   myHostBookings,
   myEarnings,
+  payoutCounts,
 };

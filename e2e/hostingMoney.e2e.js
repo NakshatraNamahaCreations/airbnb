@@ -2377,3 +2377,79 @@ test('cancellation policies: admin edits the rules and refund check-in time; quo
   await PlatformSettings.collection.updateOne({ key: 'platform' }, { $unset: { cancellation: '' } });
   settingsService.clearCache();
 });
+
+/* ------------------------------ top bar: search ------------------------------ */
+
+test('admin search: users by name, phone (any format), email or id; bookings and payments by id; deleted users by their old details; allowlisted fields', async () => {
+  const sup = await Admin.findOne({ role: 'support' });
+  const supToken = jwt.sign({ userId: sup._id, userRoles: 'admin', email: sup.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
+  const search = async (q, token = supToken) => {
+    const r = await call('GET', `/admin/search?q=${encodeURIComponent(q)}`, token);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    return r.body.data;
+  };
+
+  assert.equal((await call('GET', '/admin/search?q=Guest')).status, 401);
+  let r = await search('G');
+  assert.deepEqual([r.users, r.listings, r.bookings, r.payments].map((x) => x.length), [0, 0, 0, 0], 'too short');
+
+  r = await search('Guest One');
+  assert.ok(r.users.some((u) => String(u._id) === String(guest._id)));
+  r = await search('+91 90000 00002');
+  assert.ok(r.users.some((u) => String(u._id) === String(guest._id)), 'a phone typed with +91 and spaces');
+  r = await search(String(guest._id));
+  assert.equal(String(r.users[0]._id), String(guest._id));
+  assert.ok(r.bookings.length > 0, 'the guest\'s bookings come with them');
+
+  const booking = await Booking.findOne({ razorpayPaymentId: { $exists: true } }).lean();
+  r = await search(String(booking._id));
+  assert.equal(String(r.bookings[0]._id), String(booking._id));
+  assert.ok(r.bookings[0].listing.title);
+  r = await search(booking.razorpayPaymentId);
+  assert.ok(r.payments.some((p) => p.razorpayPaymentId === booking.razorpayPaymentId));
+
+  r = await search('Asha');
+  assert.ok(r.listings.length > 0 || r.users.length > 0);
+  r = await search('9000000501');
+  assert.ok(r.users.some((u) => u.name === 'Gone Host' && u.status === 'deleted' && u.phone === '9000000501'), 'deleted account found by its original phone');
+
+  // Regex characters are taken literally, and nothing private comes back.
+  assert.equal((await call('GET', `/admin/search?q=${encodeURIComponent('(.*')}`, supToken)).status, 200);
+  const text = JSON.stringify(await search('Guest'));
+  assert.ok(!/razorpaySignature|password|panEnc|accountNumber|tokenVersion/.test(text));
+  assert.ok((await search('Guest')).users.length <= 5);
+});
+
+/* --------------------------- top bar: what needs attention ------------------- */
+
+test('admin bell: each count is the same as the count on the page it links to', async () => {
+  const sup = await Admin.findOne({ role: 'support' });
+  const supToken = jwt.sign({ userId: sup._id, userRoles: 'admin', email: sup.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
+  // Something in each queue.
+  await Listing.collection.insertOne({ hostId: host._id, title: 'Waiting for review', status: 'pending_review', createdAt: new Date() });
+  await User.create({ phone: '9000000778', name: 'Failed KYC', roles: ['guest'], meonKyc: { status: 'failed' } });
+
+  const r = await call('GET', '/admin/attention', supToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const items = Object.fromEntries(r.body.data.items.map((i) => [i.key, i]));
+  const [listings, kyc, payments, payouts] = await Promise.all([
+    call('GET', '/admin/listings/summary', adminToken),
+    call('GET', '/admin/kyc/summary', adminToken),
+    call('GET', '/admin/payments/summary', adminToken),
+    call('GET', '/admin/payouts/summary', adminToken),
+  ]);
+  const expected = {
+    listings_review: listings.body.data.views.review,
+    kyc_review: kyc.body.data.views.review,
+    refunds_owed: payments.body.data.views.owed,
+    payouts_ready: payouts.body.data.due.ready,
+    payouts_waiting: payouts.body.data.pending.count,
+  };
+  for (const [key, count] of Object.entries(expected)) {
+    assert.equal(items[key]?.count || 0, count, key);
+  }
+  assert.ok(expected.listings_review >= 1 && expected.kyc_review >= 1);
+  assert.equal(items.listings_review.href, '/listings?view=review');
+  assert.equal(r.body.data.total, r.body.data.items.reduce((s, i) => s + i.count, 0));
+  assert.ok(r.body.data.items.every((i) => i.count > 0), 'only what is waiting');
+});

@@ -13,6 +13,7 @@ import {
 } from '../controllers/admin.controller.js';
 import { listAdmins, adminsSummary, createAdmin, updateAdmin, deleteAdmin } from '../controllers/adminManage.controller.js';
 import { listAuditLogs, auditSummary } from '../controllers/auditAdmin.controller.js';
+import { globalSearch, attention } from '../controllers/adminSearch.controller.js';
 import { listUsers, usersSummary } from '../controllers/userAdmin.controller.js';
 import { listBookings, bookingsSummary, getBookingAdmin } from '../controllers/bookingAdmin.controller.js';
 import { listPayments, paymentsSummary, getPaymentAdmin } from '../controllers/paymentAdmin.controller.js';
@@ -59,6 +60,10 @@ router.patch('/settings', authorizeAdminRoles('super_admin'), updateSettings);
 
 /* dashboard */
 router.get('/dashboard/overview', dashboardOverview);
+
+/* top bar: search and what needs attention (every admin role; read-only) */
+router.get('/search', globalSearch);
+router.get('/attention', attention);
 
 /* admin management (super_admin only) */
 router.get('/admins/summary', authorizeAdminRoles('super_admin'), adminsSummary);
