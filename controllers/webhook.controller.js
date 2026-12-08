@@ -72,22 +72,73 @@ const razorpayWebhook = async (req, res) => {
     return res.status(500).json({ ok: false });
   }
 
-  // 4. Respond fast; do the work but cap latency.
+  // 4. Respond fast; do the work after. A failure is retried by the expiry job
+  //    (retryFailedEvents), because Razorpay won't resend an event we accepted.
   res.status(200).json({ ok: true });
 
-  // 5. Async-ish handling. We `await` because Node will run it next tick anyway;
-  //    the response is already flushed.
+  // 5. The response is already flushed.
+  await processEventRow(eventRow);
+};
+
+/* -------------------------------------------------------------------------- */
+/* processing and retries                                                     */
+/* -------------------------------------------------------------------------- */
+
+// Retry after roughly 1, 2, 5, 10, 20 and 30 minutes, then every 60 minutes
+// until about a day has passed. The job runs every few minutes, so these are
+// "no earlier than" times.
+const RETRY_MINUTES = [1, 2, 5, 10, 20, 30];
+const MAX_ATTEMPTS = 30;
+const retryDelayMs = (attempts) => (RETRY_MINUTES[attempts - 1] ?? 60) * 60 * 1000;
+
+/**
+ * Run one stored event and record the outcome. On failure the event gets a
+ * `nextAttemptAt`; after MAX_ATTEMPTS it is left failed for a person to look at.
+ */
+const processEventRow = async (eventRow) => {
+  const { eventId, eventType } = eventRow;
+  eventRow.attempts = (eventRow.attempts || 0) + 1;
   try {
-    await handleEvent(eventType, payload);
+    await handleEvent(eventType, eventRow.payload?.payload || {});
     eventRow.status = 'processed';
     eventRow.processedAt = new Date();
+    eventRow.error = undefined;
+    eventRow.nextAttemptAt = undefined;
     await eventRow.save();
+    return true;
   } catch (err) {
-    apiLogger.error('webhook handler failed', { eventId, eventType, err: err.message });
+    const giveUp = eventRow.attempts >= MAX_ATTEMPTS;
     eventRow.status = 'failed';
     eventRow.error = err.message;
+    eventRow.nextAttemptAt = giveUp ? undefined : new Date(Date.now() + retryDelayMs(eventRow.attempts));
     await eventRow.save();
+    const log = giveUp ? apiLogger.error : apiLogger.warn;
+    log.call(apiLogger, giveUp ? 'webhook event failed for good, needs attention' : 'webhook event failed, will retry', {
+      eventId, eventType, attempts: eventRow.attempts, err: err.message,
+    });
+    return false;
   }
+};
+
+/**
+ * Re-run failed events that are due, and events stuck half-way (the server
+ * stopped while handling them). Called by the expiry job before it expires
+ * unpaid bookings. Safe to repeat: every handler is idempotent.
+ */
+const retryFailedEvents = async ({ limit = 50 } = {}) => {
+  const now = new Date();
+  const stuckBefore = new Date(now.getTime() - 10 * 60 * 1000);
+  const rows = await PaymentEvent.find({
+    $or: [
+      { status: 'failed', nextAttemptAt: { $lte: now } },
+      { status: 'received', createdAt: { $lte: stuckBefore } },
+    ],
+  }).sort({ createdAt: 1 }).limit(limit);
+  let processed = 0;
+  for (const row of rows) {
+    if (await processEventRow(row)) processed += 1;
+  }
+  return { tried: rows.length, processed };
 };
 
 /* -------------------------------------------------------------------------- */
@@ -119,29 +170,38 @@ const handleEvent = async (eventType, payload) => {
  */
 
 /**
+ * Razorpay's answer for an id it doesn't have. The Razorpay library rejects
+ * with `{ statusCode, error: { code, description } }`; for an unknown id that
+ * is 400 BAD_REQUEST_ERROR "The id provided does not exist". A network error
+ * has no statusCode and is NOT treated as "unknown".
+ */
+const isUnknownId = (err) =>
+  err?.statusCode === 404
+  || (err?.statusCode === 400 && /does not exist|not found/i.test(err?.error?.description || ''));
+
+/**
  * Ask Razorpay for something. Returns null when Razorpay says it doesn't
- * exist (the event is ignored); throws when Razorpay can't be reached, so the
- * event is recorded as failed instead of being acted on blindly.
+ * exist (the event is ignored); throws when Razorpay can't be reached or
+ * answers anything else, so the event is retried later instead of being
+ * acted on blindly.
  */
 const askRazorpay = async (what, lookup) => {
-  const run = async () => lookup();
-  try {
-    return await run();
-  } catch (first) {
-    // One more try for a passing network error; an unknown id fails again.
-    await new Promise((resolve) => { setTimeout(resolve, 500); });
+  const waits = [0, 1000, 3000];
+  let last;
+  for (const wait of waits) {
+    if (wait) await new Promise((resolve) => { setTimeout(resolve, wait); });
     try {
-      return await run();
+      return await lookup();
     } catch (err) {
-      const text = err?.message || err?.error?.description || '';
-      const notFound = err?.statusCode === 400 || err?.statusCode === 404 || /not found|does not exist|invalid/i.test(text);
-      if (notFound) {
+      if (isUnknownId(err)) {
         apiLogger.warn('webhook: unknown to Razorpay, ignored', { what });
         return null;
       }
-      throw new Error(`could not check ${what} with Razorpay: ${text || first?.message || 'unknown error'}`);
+      last = err;
     }
   }
+  const text = last?.error?.description || last?.message || 'unknown error';
+  throw new Error(`could not check ${what} with Razorpay (${last?.statusCode || 'no response'}): ${text}`);
 };
 
 /** The real payment, or null when it isn't in `status` for that order. */
@@ -320,4 +380,4 @@ const handleRefundFailed = async (payload) => {
   }
 };
 
-export { razorpayWebhook };
+export { razorpayWebhook, retryFailedEvents };

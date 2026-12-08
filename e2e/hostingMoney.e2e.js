@@ -1377,7 +1377,10 @@ test('suggested destinations: what a tap finds, issues flagged, bulk import chec
 
 /* ------------------------- security: Phase 0 fixes ------------------------ */
 
-/** Send a webhook signed with the real webhook secret, as an attacker who knows it would. */
+const { default: PaymentEvent } = await import('../models/paymentEvent.model.js');
+const { default: PaymentModel } = await import('../models/payment.model.js');
+
+/** Send a webhook signed with the real webhook secret (as Razorpay, or an attacker who knows it), and wait until it's handled. */
 const sendSignedWebhook = async (body, eventId) => {
   const raw = JSON.stringify(body);
   const sig = crypto.createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(raw).digest('hex');
@@ -1386,49 +1389,145 @@ const sendSignedWebhook = async (body, eventId) => {
     headers: { 'Content-Type': 'application/json', 'x-razorpay-signature': sig, 'x-razorpay-event-id': eventId },
     body: raw,
   });
-  await new Promise((r) => setTimeout(r, 300)); // the webhook finishes after responding
+  // The webhook replies first and works after; wait for it to finish (up to ~6 s,
+  // which covers the lookups' own retries when Razorpay is "down").
+  for (let i = 0; i < 60; i += 1) {
+    const row = await PaymentEvent.findOne({ eventId }).lean();
+    if (row && row.status !== 'received') break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
   return res.status;
 };
 
-test('webhook: a correctly signed but forged payment.captured does not confirm anything', async () => {
-  const stay = { listingId, checkInDate: ymd(60), checkOutDate: ymd(61), guests: { adults: 1 } };
-  const order = await call('POST', '/bookings/order', guestToken, stay);
+/** A booking for nights nobody else has, ordered by `token`. */
+let nextFreeDay = 70;
+const freshOrder = async (token = guestToken) => {
+  const day = nextFreeDay;
+  nextFreeDay += 2;
+  const order = await call('POST', '/bookings/order', token, { listingId, checkInDate: ymd(day), checkOutDate: ymd(day + 1), guests: { adults: 1 } });
   assert.equal(order.status, 201, JSON.stringify(order.body));
+  return order.body;
+};
 
-  // 1. A payment id Razorpay has never heard of.
-  let status = await sendSignedWebhook({
+/** A booking the guest has really paid for and the app has verified. */
+const paidBooking = async () => {
+  const order = await freshOrder();
+  const paid = gateway.pay(order.orderId);
+  const r = await call('POST', '/bookings/verify', guestToken, { bookingId: order.bookingId, ...paid });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  return { order, paid };
+};
+
+test('webhook: a signed payment.captured for a payment Razorpay never made confirms nothing', async () => {
+  const order = await freshOrder();
+  const status = await sendSignedWebhook({
     event: 'payment.captured',
     created_at: 2,
-    payload: { payment: { entity: { id: 'pay_forged_1', order_id: order.body.orderId, amount: order.body.amount } } },
-  }, 'evt_forged_1');
+    payload: { payment: { entity: { id: 'pay_forged_1', order_id: order.orderId, amount: order.amount } } },
+  }, 'evt_forged_unknown');
   assert.equal(status, 200);
-  let b = await Booking.findById(order.body.bookingId).lean();
+  const b = await Booking.findById(order.bookingId).lean();
   assert.equal(b.status, 'pending_payment', 'an unknown payment must not confirm the booking');
   assert.equal(await HostEarning.countDocuments({ bookingId: b._id }), 0);
+});
 
-  // 2. A real payment, but for a different order (replaying someone else's payment).
-  const other = await call('POST', '/bookings/order', guest2Token, { listingId, checkInDate: ymd(62), checkOutDate: ymd(63), guests: { adults: 1 } });
-  assert.equal(other.status, 201, JSON.stringify(other.body));
-  const otherPaid = gateway.pay(other.body.orderId);
-  status = await sendSignedWebhook({
+test('webhook: someone else\'s real payment can\'t be replayed against another order', async () => {
+  const mine = await freshOrder();
+  const theirs = await freshOrder(guest2Token);
+  const theirPayment = gateway.pay(theirs.orderId);
+  const status = await sendSignedWebhook({
     event: 'payment.captured',
     created_at: 3,
-    payload: { payment: { entity: { id: otherPaid.razorpayPaymentId, order_id: order.body.orderId, amount: order.body.amount } } },
-  }, 'evt_forged_2');
+    payload: { payment: { entity: { id: theirPayment.razorpayPaymentId, order_id: mine.orderId, amount: mine.amount } } },
+  }, 'evt_forged_replay');
   assert.equal(status, 200);
-  b = await Booking.findById(order.body.bookingId).lean();
+  const b = await Booking.findById(mine.bookingId).lean();
   assert.equal(b.status, 'pending_payment', 'a payment for another order must not confirm this booking');
+});
 
-  // 3. A forged refund for a refund id Razorpay doesn't have changes no totals.
-  status = await sendSignedWebhook({
+test('webhook: a forged refund on a real, paid booking changes no totals', async () => {
+  const { paid } = await paidBooking();
+  const before = await PaymentModel.findOne({ razorpayPaymentId: paid.razorpayPaymentId }).lean();
+  assert.ok(before, 'the paid booking has a payment record');
+  const status = await sendSignedWebhook({
     event: 'refund.processed',
     created_at: 4,
-    payload: { refund: { entity: { id: 'rfnd_forged_1', payment_id: otherPaid.razorpayPaymentId, amount: 100000, status: 'processed' } } },
-  }, 'evt_forged_3');
+    payload: { refund: { entity: { id: 'rfnd_forged_1', payment_id: paid.razorpayPaymentId, amount: before.amount, status: 'processed' } } },
+  }, 'evt_forged_refund');
   assert.equal(status, 200);
-  const { default: Payment } = await import('../models/payment.model.js');
-  const pay = await Payment.findOne({ razorpayPaymentId: otherPaid.razorpayPaymentId }).lean();
-  assert.equal(pay?.refundedAmount || 0, 0, 'a forged refund must not be counted');
+  const after = await PaymentModel.findOne({ razorpayPaymentId: paid.razorpayPaymentId }).lean();
+  assert.equal(after.refundedAmount || 0, before.refundedAmount || 0, 'a forged refund must not be counted');
+  assert.equal(after.status, before.status);
+});
+
+test('webhook: a genuine refund made in the Razorpay dashboard is still counted, with Razorpay\'s amount', async () => {
+  const { paid } = await paidBooking();
+  // An admin refunds ₹100 in the Razorpay dashboard: Razorpay has it…
+  const real = { id: 'rfnd_dashboard_1', payment_id: paid.razorpayPaymentId, amount: 10000, status: 'processed' };
+  gateway.refunds.push(real);
+  // …and the event claims a bigger amount; Razorpay's own amount wins.
+  const status = await sendSignedWebhook({
+    event: 'refund.processed',
+    created_at: 5,
+    payload: { refund: { entity: { ...real, amount: 999999 } } },
+  }, 'evt_real_refund');
+  assert.equal(status, 200);
+  const p = await PaymentModel.findOne({ razorpayPaymentId: paid.razorpayPaymentId }).lean();
+  assert.equal(p.refundedAmount, 10000);
+  assert.equal(p.status, 'partially_refunded');
+});
+
+test('webhook: payment.failed only marks a booking failed when Razorpay agrees', async () => {
+  // Forged: Razorpay says this payment was captured, not failed.
+  const ok = await freshOrder();
+  const okPaid = gateway.pay(ok.orderId);
+  await sendSignedWebhook({
+    event: 'payment.failed',
+    created_at: 6,
+    payload: { payment: { entity: { id: okPaid.razorpayPaymentId, order_id: ok.orderId, error_description: 'forged' } } },
+  }, 'evt_forged_failed');
+  assert.equal((await Booking.findById(ok.bookingId).lean()).status, 'pending_payment');
+
+  // Genuine: the card was declined at Razorpay.
+  const bad = await freshOrder();
+  gateway.payments.set('pay_declined_1', { id: 'pay_declined_1', order_id: bad.orderId, amount: bad.amount, status: 'failed' });
+  await sendSignedWebhook({
+    event: 'payment.failed',
+    created_at: 7,
+    payload: { payment: { entity: { id: 'pay_declined_1', order_id: bad.orderId, error_description: 'card declined' } } },
+  }, 'evt_real_failed');
+  assert.equal((await Booking.findById(bad.bookingId).lean()).status, 'failed');
+});
+
+test('webhook: when Razorpay can\'t be reached the event is kept and retried, then confirms the booking', async () => {
+  const order = await freshOrder();
+  const paid = gateway.pay(order.orderId);
+  const realFetch = gateway.fetchPayment;
+  gateway.fetchPayment = async () => { throw new Error('connect ETIMEDOUT'); }; // no statusCode: a network failure
+  try {
+    await sendSignedWebhook({
+      event: 'payment.captured',
+      created_at: 8,
+      payload: { payment: { entity: { id: paid.razorpayPaymentId, order_id: order.orderId, amount: order.amount } } },
+    }, 'evt_unreachable');
+  } finally {
+    gateway.fetchPayment = realFetch;
+  }
+  let row = await PaymentEvent.findOne({ eventId: 'evt_unreachable' }).lean();
+  assert.equal(row.status, 'failed');
+  assert.equal(row.attempts, 1);
+  assert.ok(row.nextAttemptAt, 'a retry is scheduled');
+  assert.equal((await Booking.findById(order.bookingId).lean()).status, 'pending_payment');
+
+  // Razorpay is back; the expiry job's retry runs once the retry time has come.
+  await PaymentEvent.updateOne({ eventId: 'evt_unreachable' }, { $set: { nextAttemptAt: new Date(Date.now() - 1000) } });
+  const { retryFailedEvents } = await import('../controllers/webhook.controller.js');
+  const result = await retryFailedEvents();
+  assert.ok(result.processed >= 1);
+  row = await PaymentEvent.findOne({ eventId: 'evt_unreachable' }).lean();
+  assert.equal(row.status, 'processed');
+  assert.equal(row.attempts, 2);
+  assert.equal((await Booking.findById(order.bookingId).lean()).status, 'confirmed');
 });
 
 test('admin listing writes and image uploads: support is refused, admins are audited', async () => {

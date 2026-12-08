@@ -16,6 +16,7 @@ import HostEarning from '../models/hostEarning.model.js';
 import earnings from './earnings.service.js';
 import settingsService from './settings.service.js';
 import { apiLogger } from '../utils/logger.js';
+import { retryFailedEvents } from '../controllers/webhook.controller.js';
 
 const DEFAULT_INTERVAL_MIN = 5;
 
@@ -84,6 +85,13 @@ const runOnce = async () => {
   let subscriptions = 0;
   let completed = 0;
   let repaired = 0;
+  let webhooks = 0;
+
+  // First, so a payment whose webhook failed is confirmed before its booking
+  // would be marked expired (an expired booking can still be confirmed, but
+  // this keeps the guest from seeing it expire in between).
+  try { webhooks = (await retryFailedEvents()).processed; }
+  catch (err) { apiLogger.error('expiryJob: webhook retries failed', { err: err.message }); }
 
   try { bookings = await sweepBookings(); }
   catch (err) { apiLogger.error('expiryJob: bookings sweep failed', { err: err.message }); }
@@ -97,10 +105,10 @@ const runOnce = async () => {
   try { repaired = await repairEarnings(); }
   catch (err) { apiLogger.error('expiryJob: repairing earnings failed', { err: err.message }); }
 
-  if (bookings || subscriptions || completed || repaired) {
-    apiLogger.info('expiryJob swept', { bookings, subscriptions, completed, repaired });
+  if (bookings || subscriptions || completed || repaired || webhooks) {
+    apiLogger.info('expiryJob swept', { bookings, subscriptions, completed, repaired, webhooks });
   }
-  return { bookings, subscriptions, completed, repaired };
+  return { bookings, subscriptions, completed, repaired, webhooks };
 };
 
 let _timer = null;
