@@ -14,6 +14,7 @@ import Favorite from '../models/favorite.model.js';
 import Feedback from '../models/feedback.model.js';
 import dayjs from 'dayjs';
 import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
+import { writeAudit } from '../utils/auditLogger.js';
 
 
 
@@ -83,6 +84,12 @@ const registerListing = asyncHandler(async(req, res) => {
   });
 
   await newListing.save();
+
+  await writeAudit(req, {
+    action: 'listing.create',
+    target: { model: 'Listing', id: newListing._id },
+    payload: { title, hostId: String(hostId), status },
+  });
 
   res.status(201).json({ message: 'Listing created successfully', listing: newListing });
 });
@@ -725,6 +732,11 @@ const updateListing = asyncHandler(async(req, res) => {
   }
 
 
+  const before = await Listing.findById(id).select('status pricePerNight').lean();
+  if (!before) {
+    return res.status(404).json({ message: 'Listing not found' });
+  }
+
   const updated = await Listing.findByIdAndUpdate(
     id,
     { $set: updateData },
@@ -734,6 +746,20 @@ const updateListing = asyncHandler(async(req, res) => {
   if (!updated) {
     return res.status(404).json({ message: 'Listing not found' });
   }
+
+  // Which fields were sent, plus before → after for the two that matter most.
+  const changes = {};
+  if (updateData.status !== undefined && updateData.status !== before.status) {
+    changes.status = { from: before.status, to: updated.status };
+  }
+  if (updateData.pricePerNight !== undefined && Number(updateData.pricePerNight) !== Number(before.pricePerNight)) {
+    changes.pricePerNight = { from: before.pricePerNight, to: updated.pricePerNight };
+  }
+  await writeAudit(req, {
+    action: 'listing.update',
+    target: { model: 'Listing', id },
+    payload: { fields: Object.keys(updateData), changes },
+  });
 
   res.status(200).json({
     message: 'Listing updated successfully',
@@ -750,8 +776,20 @@ const deleteListing = asyncHandler(async(req, res) => {
   }
 
   const deletedListing = await Listing.findByIdAndDelete(id).lean();
+  if (!deletedListing) {
+    return res.status(404).json({ message: 'Listing not found' });
+  }
 
-  console.log('deletedListing: ', deletedListing);
+  await writeAudit(req, {
+    action: 'listing.delete',
+    target: { model: 'Listing', id },
+    payload: {
+      title: deletedListing.title,
+      city: deletedListing.city || null,
+      hostId: deletedListing.hostId ? String(deletedListing.hostId) : null,
+      status: deletedListing.status,
+    },
+  });
 
   res.status(200).json({
     message: 'Listing deleted successfully',

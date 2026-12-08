@@ -175,7 +175,8 @@ JWT payload (user): `{ userId, userRoles, email }`. TTL 30 days. Signed with `pr
 
 ### 4.2 Admin Auth (email + password)
 - `POST /admin/login` — `{ email, password }` → `{ token, admin }`. Sets `jwt` httpOnly cookie (sameSite=strict, 30d).
-- `POST /admin/logout` — clears the cookie.
+- `POST /admin/logout` — clears the cookie (this browser only).
+- **Ending sessions.** Admin tokens carry `tv` (the admin's `tokenVersion`; missing counts as 0). Raising the version (own password change, `POST /admin/me/sign-out-everywhere`, a super admin's password reset) makes every older token get 401 `session_revoked`. Suspending an admin blocks them at once (403) without a version change.
 - **No public signup.** Admins are created via [scripts/seedSuperAdmin.js](scripts/seedSuperAdmin.js) (super-admins) or `POST /admin/admins` (super-admin only).
 
 JWT payload (admin): `{ userId: admin._id, userRoles: 'admin', email }`.
@@ -374,7 +375,8 @@ See [backend_data.md](backend_data.md) for full request/response detail. Summary
 | POST | `/admin/login` | none |
 | POST | `/admin/logout` | admin |
 | GET | `/admin/me` | admin |
-| PATCH | `/admin/me` | admin |
+| PATCH | `/admin/me` | admin | { name?, phone?, password?, currentPassword? }. A new password (8+) needs the current one: 422 `wrong_password`, `weak_password` or `same_password`. Changing it signs out every other session and returns a fresh `token` for this browser |
+| POST | `/admin/me/sign-out-everywhere` | admin | Ends every session of this admin and returns `data.token` for this browser. Admin tokens carry `tv`, checked against `Admin.tokenVersion` (a missing value counts as 0); a stale one gets 401 `session_revoked`. A super admin's password reset also ends that admin's sessions |
 | GET | `/admin/dashboard/overview` | admin |
 | GET | `/admin/admins/summary` | super_admin | total, active, suspended, byRole {active, suspended}, signedInThisWeek, activeThisWeek (signed in or acted), neverSignedIn |
 | GET | `/admin/admins` | super_admin | Super admins first. Query: q (name, email, phone), role, status. Each row adds `activity` {lastActionAt, totalActions, actions7Days, privateData30Days} from the audit log |

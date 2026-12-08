@@ -53,12 +53,17 @@ const gateway = {
   },
   async fetchPayment(id) {
     const p = this.payments.get(id);
-    if (!p) throw new Error('payment not found');
+    if (!p) { const e = new Error('payment not found'); e.statusCode = 404; throw e; }
     return p;
   },
   async refundPayment({ paymentId, amountPaise }) {
     const r = { id: `rfnd_e2e_${this.refunds.length + 1}`, payment_id: paymentId, amount: amountPaise, status: 'processed' };
     this.refunds.push(r);
+    return r;
+  },
+  async fetchRefund(paymentId, refundId) {
+    const r = this.refunds.find((x) => x.id === refundId && x.payment_id === paymentId);
+    if (!r) { const e = new Error('refund not found'); e.statusCode = 404; throw e; }
     return r;
   },
   /** The guest pays in the checkout: returns what the app would send to /verify. */
@@ -1368,4 +1373,107 @@ test('suggested destinations: what a tap finds, issues flagged, bulk import chec
   // The old open write routes are gone.
   assert.equal((await call('POST', '/suggested-destinations', adminToken, { place: 'Old way', location: { type: 'Point', coordinates: [1, 1] } })).status, 404);
   assert.equal((await call('DELETE', `/admin/suggested-destinations/${goa._id}`, adminToken)).status, 200);
+});
+
+/* ------------------------- security: Phase 0 fixes ------------------------ */
+
+/** Send a webhook signed with the real webhook secret, as an attacker who knows it would. */
+const sendSignedWebhook = async (body, eventId) => {
+  const raw = JSON.stringify(body);
+  const sig = crypto.createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(raw).digest('hex');
+  const res = await fetch(`${BASE}/payments/razorpay/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-razorpay-signature': sig, 'x-razorpay-event-id': eventId },
+    body: raw,
+  });
+  await new Promise((r) => setTimeout(r, 300)); // the webhook finishes after responding
+  return res.status;
+};
+
+test('webhook: a correctly signed but forged payment.captured does not confirm anything', async () => {
+  const stay = { listingId, checkInDate: ymd(60), checkOutDate: ymd(61), guests: { adults: 1 } };
+  const order = await call('POST', '/bookings/order', guestToken, stay);
+  assert.equal(order.status, 201, JSON.stringify(order.body));
+
+  // 1. A payment id Razorpay has never heard of.
+  let status = await sendSignedWebhook({
+    event: 'payment.captured',
+    created_at: 2,
+    payload: { payment: { entity: { id: 'pay_forged_1', order_id: order.body.orderId, amount: order.body.amount } } },
+  }, 'evt_forged_1');
+  assert.equal(status, 200);
+  let b = await Booking.findById(order.body.bookingId).lean();
+  assert.equal(b.status, 'pending_payment', 'an unknown payment must not confirm the booking');
+  assert.equal(await HostEarning.countDocuments({ bookingId: b._id }), 0);
+
+  // 2. A real payment, but for a different order (replaying someone else's payment).
+  const other = await call('POST', '/bookings/order', guest2Token, { listingId, checkInDate: ymd(62), checkOutDate: ymd(63), guests: { adults: 1 } });
+  assert.equal(other.status, 201, JSON.stringify(other.body));
+  const otherPaid = gateway.pay(other.body.orderId);
+  status = await sendSignedWebhook({
+    event: 'payment.captured',
+    created_at: 3,
+    payload: { payment: { entity: { id: otherPaid.razorpayPaymentId, order_id: order.body.orderId, amount: order.body.amount } } },
+  }, 'evt_forged_2');
+  assert.equal(status, 200);
+  b = await Booking.findById(order.body.bookingId).lean();
+  assert.equal(b.status, 'pending_payment', 'a payment for another order must not confirm this booking');
+
+  // 3. A forged refund for a refund id Razorpay doesn't have changes no totals.
+  status = await sendSignedWebhook({
+    event: 'refund.processed',
+    created_at: 4,
+    payload: { refund: { entity: { id: 'rfnd_forged_1', payment_id: otherPaid.razorpayPaymentId, amount: 100000, status: 'processed' } } },
+  }, 'evt_forged_3');
+  assert.equal(status, 200);
+  const { default: Payment } = await import('../models/payment.model.js');
+  const pay = await Payment.findOne({ razorpayPaymentId: otherPaid.razorpayPaymentId }).lean();
+  assert.equal(pay?.refundedAmount || 0, 0, 'a forged refund must not be counted');
+});
+
+test('admin listing writes and image uploads: support is refused, admins are audited', async () => {
+  const sup = await Admin.findOne({ role: 'support' });
+  const supToken = jwt.sign({ userId: sup._id, userRoles: 'admin', email: sup.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
+
+  const before = await Listing.findById(listingId).lean();
+  assert.equal((await call('POST', '/listings', supToken, { hostId: String(host._id), title: 'By support', maxGuests: 2, pricePerNight: 1000 })).status, 403);
+  assert.equal((await call('PATCH', `/listings/${listingId}`, supToken, { status: 'active', title: 'Changed by support' })).status, 403);
+  assert.equal((await call('DELETE', `/listings/${listingId}`, supToken)).status, 403);
+  assert.equal((await call('POST', '/uploads/presign', supToken, { files: [{ contentType: 'image/jpeg' }] })).status, 403);
+  const after = await Listing.findById(listingId).lean();
+  assert.equal(after.title, before.title, 'support must not be able to change a listing');
+
+  // A full admin can still edit, and the edit is in the audit log with before → after.
+  const r = await call('PATCH', `/listings/${listingId}`, adminToken, { pricePerNight: Number(before.pricePerNight) + 1 });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const { default: AuditLog } = await import('../models/auditLog.model.js');
+  const entry = await AuditLog.findOne({ action: 'listing.update', 'target.id': listingId }).sort({ createdAt: -1 }).lean();
+  assert.ok(entry, 'listing edit must be audited');
+  assert.equal(entry.payload.changes.pricePerNight.to, Number(before.pricePerNight) + 1);
+  await call('PATCH', `/listings/${listingId}`, adminToken, { pricePerNight: before.pricePerNight });
+});
+
+test('wishlists: nobody can rename, delete or add to someone else\'s', async () => {
+  const { default: Wishlist } = await import('../models/wishlist.model.js');
+  const mine = await Wishlist.create({ name: 'guest one trips', user: guest._id });
+
+  // Guest Two tries Guest One's wishlist.
+  let r = await call('PATCH', `/wishlists/${mine._id}`, guest2Token, { name: 'hacked' });
+  assert.equal(r.status, 404);
+  r = await call('DELETE', `/wishlists/${mine._id}`, guest2Token);
+  assert.equal(r.status, 404);
+  r = await call('POST', '/wishlists/favorite', guest2Token, { wishlistId: String(mine._id), listingId: String(listingId) });
+  assert.equal(r.status, 404);
+  const still = await Wishlist.findById(mine._id).lean();
+  assert.equal(still.name, 'guest one trips');
+
+  // An operator object instead of an id is refused.
+  r = await call('POST', '/wishlists/favorite', guest2Token, { wishlistId: String(mine._id), listingId: { $ne: null } });
+  assert.equal(r.status, 404);
+
+  // The owner still can.
+  r = await call('PATCH', `/wishlists/${mine._id}`, guestToken, { name: 'renamed' });
+  assert.equal(r.status, 200);
+  r = await call('DELETE', `/wishlists/${mine._id}`, guestToken);
+  assert.equal(r.status, 200);
 });

@@ -195,7 +195,8 @@ const updateWishlist = asyncHandler(async(req, res) => {
     throw new NotFoundError('Invalid ID');
   }
 
-  const wishlist = await Wishlist.findByIdAndUpdate(id, {
+  // Only the owner's own wishlist; anyone else's id is "doesn't exist".
+  const wishlist = await Wishlist.findOneAndUpdate({ _id: id, user: userId }, {
     $set: { name },
   }, { new: true, runValidators: true });
 
@@ -216,8 +217,8 @@ const deleteWishlist = asyncHandler(async(req, res) => {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw new NotFoundError('Invalid ID');
   }
-  // delete wishlist
-  const wishlist = await Wishlist.findByIdAndDelete(id);
+  // Only the owner's own wishlist; anyone else's id is "doesn't exist".
+  const wishlist = await Wishlist.findOneAndDelete({ _id: id, user: userId });
 
   if (!wishlist) {
     throw new NotFoundError('Wishlist doesn\'t exist');
@@ -233,6 +234,11 @@ const deleteWishlist = asyncHandler(async(req, res) => {
 const toggleWishlist = asyncHandler(async(req, res) => {
   const { userId } = req;
   const { wishlistId, listingId } = req.body;
+
+  // Plain ids only: a JSON object here would become a database operator.
+  if (!mongoose.Types.ObjectId.isValid(String(listingId)) || typeof listingId !== 'string') {
+    throw new NotFoundError('Listing doesn\'t exist');
+  }
 
   const listing = await Listing.findById(listingId).lean();
 
@@ -259,8 +265,10 @@ const toggleWishlist = asyncHandler(async(req, res) => {
     });
   } else {
 
-    const wishlist = await Wishlist.findById(wishlistId)
-      .lean();
+    // The wishlist must be the user's own.
+    const wishlist = typeof wishlistId === 'string' && mongoose.Types.ObjectId.isValid(wishlistId)
+      ? await Wishlist.findOne({ _id: wishlistId, user: userId }).lean()
+      : null;
 
     if (!wishlist) {
       throw new NotFoundError('Wishlist doesn\'t exist');

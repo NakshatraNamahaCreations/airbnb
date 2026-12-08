@@ -77,6 +77,9 @@ const authenticateAdmin = asyncHandler(async (req, res, next) => {
     if (admin.status === 'suspended') {
       return res.status(403).json({ code: 'admin_suspended', message: 'Admin account suspended' });
     }
+    if ((decoded.tv ?? 0) !== (admin.tokenVersion ?? 0)) {
+      return res.status(401).json({ code: 'session_revoked', message: 'This session was signed out' });
+    }
 
     req.admin = admin;
     req.adminId = admin._id;
@@ -126,6 +129,9 @@ const authenticateAny = asyncHandler(async (req, res, next) => {
   if (admin) {
     if (admin.status === "suspended") {
       return res.status(403).json({ code: "admin_suspended" });
+    }
+    if ((decoded.tv ?? 0) !== (admin.tokenVersion ?? 0)) {
+      return res.status(401).json({ code: "session_revoked", message: "session_revoked" });
     }
     req.admin = admin;
     req.adminId = admin._id;

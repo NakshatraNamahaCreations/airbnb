@@ -32,7 +32,10 @@ export const CATEGORY_ACTIONS = {
     'subscription.grant', 'subscription.revoke', 'commission.host',
     'payout_account.verify', 'payout_account.unverify', 'kyc.override',
   ],
-  listings: ['listing.approve', 'listing.reject', 'listing.pause', 'listing.activate', 'commission.listing'],
+  listings: [
+    'listing.approve', 'listing.reject', 'listing.pause', 'listing.activate', 'commission.listing',
+    'listing.create', 'listing.update', 'listing.delete',
+  ],
   money: ['booking.cancel', 'payment.refund', 'payout.create', 'payout.mark_paid', 'payout.cancel'],
   data: ['host_tax_profile.reveal', 'kyc.view_documents', 'listing.view_property_proof', 'report.download', 'payout.export'],
   content: [
@@ -41,7 +44,7 @@ export const CATEGORY_ACTIONS = {
     'feedback.delete',
   ],
   platform: ['settings.update'],
-  admins: ['admin.create', 'admin.update', 'admin.delete', 'admin.self.update'],
+  admins: ['admin.create', 'admin.update', 'admin.delete', 'admin.self.update', 'admin.sessions_revoked'],
 };
 const CATEGORY_KEYS = [...Object.keys(CATEGORY_ACTIONS), 'other'];
 const KNOWN_ACTIONS = Object.values(CATEGORY_ACTIONS).flat();
@@ -52,7 +55,7 @@ export const SENSITIVE_ACTIONS = CATEGORY_ACTIONS.data;
 /** Removes, cancels, refunds or blocks something. */
 export const DESTRUCTIVE_ACTIONS = [
   'user.delete', 'user.suspend', 'user.downgrade_from_host', 'admin.delete',
-  'listing.reject', 'booking.cancel', 'payment.refund', 'payout.cancel',
+  'listing.reject', 'listing.delete', 'booking.cancel', 'payment.refund', 'payout.cancel',
   'subscription.revoke', 'feedback.delete', 'featured.delete', 'suggestion.delete',
 ];
 
@@ -180,6 +183,7 @@ const labelFromPayload = (log) => {
   const p = log.payload || {};
   if (log.action === 'featured.delete' && p.name) return p.name;
   if (log.action === 'suggestion.delete' && p.place) return p.place;
+  if (log.action === 'listing.delete' && p.title) return p.title;
   if (log.action === 'feedback.delete' && p.rating) return `${p.rating}★ review`;
   if ((log.action === 'admin.create' || log.action === 'admin.delete') && p.email) return p.name || p.email;
   return null;

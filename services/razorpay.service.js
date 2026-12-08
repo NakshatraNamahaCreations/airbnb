@@ -29,6 +29,15 @@ const fetchPayment = async (paymentId) => {
 };
 
 /**
+ * Fetch one refund of a payment. Used by the webhook to check a refund event
+ * against Razorpay before changing any totals.
+ */
+const fetchRefund = async (paymentId, refundId) => {
+  const rp = getRazorpay();
+  return rp.payments.fetchRefund(paymentId, refundId);
+};
+
+/**
  * Issue a refund.
  * @param {Object} p
  * @param {string} p.paymentId
@@ -45,4 +54,4 @@ const refundPayment = async ({ paymentId, amountPaise, notes = {}, speed = 'norm
   });
 };
 
-export default { createOrder, fetchPayment, refundPayment };
+export default { createOrder, fetchPayment, fetchRefund, refundPayment };

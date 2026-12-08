@@ -9,6 +9,7 @@ import Subscription from '../models/subscription.model.js';
 import Payment from '../models/payment.model.js';
 import bookingLifecycle from '../services/bookingLifecycle.service.js';
 import hostPlan from '../services/hostPlan.service.js';
+import razorpayService from '../services/razorpay.service.js';
 
 /**
  * POST /api/v1/payments/razorpay/webhook
@@ -110,10 +111,72 @@ const handleEvent = async (eventType, payload) => {
   }
 };
 
+/*
+ * The event body is never trusted on its own. A valid signature only proves
+ * the sender knows the webhook secret, so every event is checked against
+ * Razorpay with our API key before it changes anything, and Razorpay's own
+ * values (amount, status) are used instead of the event's.
+ */
+
+/**
+ * Ask Razorpay for something. Returns null when Razorpay says it doesn't
+ * exist (the event is ignored); throws when Razorpay can't be reached, so the
+ * event is recorded as failed instead of being acted on blindly.
+ */
+const askRazorpay = async (what, lookup) => {
+  const run = async () => lookup();
+  try {
+    return await run();
+  } catch (first) {
+    // One more try for a passing network error; an unknown id fails again.
+    await new Promise((resolve) => { setTimeout(resolve, 500); });
+    try {
+      return await run();
+    } catch (err) {
+      const text = err?.message || err?.error?.description || '';
+      const notFound = err?.statusCode === 400 || err?.statusCode === 404 || /not found|does not exist|invalid/i.test(text);
+      if (notFound) {
+        apiLogger.warn('webhook: unknown to Razorpay, ignored', { what });
+        return null;
+      }
+      throw new Error(`could not check ${what} with Razorpay: ${text || first?.message || 'unknown error'}`);
+    }
+  }
+};
+
+/** The real payment, or null when it isn't in `status` for that order. */
+const realPayment = async (razorpayPaymentId, razorpayOrderId, status) => {
+  if (!razorpayPaymentId || !razorpayOrderId) return null;
+  const real = await askRazorpay(`payment ${razorpayPaymentId}`, () => razorpayService.fetchPayment(razorpayPaymentId));
+  if (!real || real.order_id !== razorpayOrderId || real.status !== status) {
+    apiLogger.warn('webhook payment event does not match Razorpay, ignored', {
+      razorpayPaymentId, razorpayOrderId, expectedStatus: status, realOrderId: real?.order_id, realStatus: real?.status,
+    });
+    return null;
+  }
+  return real;
+};
+
+/** The real refund, or null when it doesn't belong to that payment. */
+const realRefund = async (razorpayPaymentId, refundId) => {
+  if (!razorpayPaymentId || !refundId) return null;
+  const real = await askRazorpay(`refund ${refundId}`, () => razorpayService.fetchRefund(razorpayPaymentId, refundId));
+  if (!real || real.id !== refundId || real.payment_id !== razorpayPaymentId) {
+    apiLogger.warn('webhook refund event does not match Razorpay, ignored', { razorpayPaymentId, refundId });
+    return null;
+  }
+  return real;
+};
+
 const handlePaymentCaptured = async (payload) => {
   const p = payload?.payment?.entity;
   if (!p) return;
-  const { id: razorpayPaymentId, order_id: razorpayOrderId, amount } = p;
+  const { id: razorpayPaymentId, order_id: razorpayOrderId } = p;
+
+  const real = await realPayment(razorpayPaymentId, razorpayOrderId, 'captured');
+  if (!real) return;
+  // Razorpay's own amount, not the one in the event.
+  const { amount } = real;
 
   // Try to match a booking by order id
   const booking = await Booking.findOne({ razorpayOrderId });
@@ -164,6 +227,8 @@ const handlePaymentFailed = async (payload) => {
   if (!p) return;
   const { id: razorpayPaymentId, order_id: razorpayOrderId, error_description } = p;
 
+  if (!(await realPayment(razorpayPaymentId, razorpayOrderId, 'failed'))) return;
+
   const booking = await Booking.findOne({ razorpayOrderId });
   if (booking && ['pending_payment'].includes(booking.status)) {
     booking.status = 'failed';
@@ -192,7 +257,11 @@ const handlePaymentFailed = async (payload) => {
 const handleRefundProcessed = async (payload) => {
   const r = payload?.refund?.entity;
   if (!r) return;
-  const { id: refundId, payment_id: razorpayPaymentId, amount, status, notes } = r;
+  const real = await realRefund(r.payment_id, r.id);
+  if (!real) return;
+  // Razorpay's own amount and status, not the event's.
+  const { id: refundId, payment_id: razorpayPaymentId, amount, status } = real;
+  const notes = real.notes || r.notes;
 
   // Refunds started from our own API are already recorded; one started in the
   // Razorpay dashboard is recorded here. Either way it is counted once.
@@ -235,6 +304,11 @@ const handleRefundProcessed = async (payload) => {
 const handleRefundFailed = async (payload) => {
   const r = payload?.refund?.entity;
   if (!r) return;
+  const real = await realRefund(r.payment_id, r.id);
+  if (!real || real.status !== 'failed') {
+    if (real) apiLogger.warn('webhook refund.failed but Razorpay says otherwise, ignored', { refundId: r.id, realStatus: real.status });
+    return;
+  }
   await Payment.findOneAndUpdate(
     { 'refunds.refundId': r.id },
     { $set: { 'refunds.$.status': 'failed' } },

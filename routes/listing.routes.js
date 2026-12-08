@@ -13,7 +13,7 @@ import {
   deleteListing,
   searchListings,
 } from '../controllers/listing.controller.js';
-import { authenticate, authenticateAdmin, authorizeRoles } from '../middlewares/authMiddleware.js';
+import { authenticate, authenticateAdmin, authorizeRoles, authorizeAdminRoles } from '../middlewares/authMiddleware.js';
 import requireHostSubscription from '../middlewares/requireHostSubscription.js';
 import { hostEarningsPreview } from '../controllers/commission.controller.js';
 
@@ -29,10 +29,10 @@ router.post('/me', authenticate, authorizeRoles('host'), requireHostSubscription
 router.patch('/me/:id', authenticate, authorizeRoles('host'), requireHostSubscription, updateMyListing);
 router.delete('/me/:id', authenticate, authorizeRoles('host'), deleteMyListing);
 
-// Admin-only mutations
-router.post('/', authenticateAdmin, registerListing);
-router.patch('/:id', authenticateAdmin, updateListing);
-router.delete('/:id', authenticateAdmin, deleteListing);
+// Admin-only mutations. Support admins are read-only, so they are refused here.
+router.post('/', authenticateAdmin, authorizeAdminRoles('super_admin', 'admin'), registerListing);
+router.patch('/:id', authenticateAdmin, authorizeAdminRoles('super_admin', 'admin'), updateListing);
+router.delete('/:id', authenticateAdmin, authorizeAdminRoles('super_admin', 'admin'), deleteListing);
 
 // User-facing reads
 router.get('/', authenticate, getAllListings);

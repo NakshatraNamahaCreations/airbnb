@@ -83,7 +83,7 @@ export const listAdmins = async (req, res) => {
         { $sort: { _rank: 1, status: 1, _name: 1 } },
         { $skip: skip },
         { $limit: limit },
-        { $project: { password: 0, _rank: 0, _name: 0, __v: 0 } },
+        { $project: { password: 0, tokenVersion: 0, _rank: 0, _name: 0, __v: 0 } },
       ]),
       Admin.countDocuments(filter),
     ]);
@@ -162,6 +162,7 @@ export const createAdmin = async (req, res) => {
     });
     const safe = admin.toObject();
     delete safe.password;
+    delete safe.tokenVersion;
 
     await writeAudit(req, { action: 'admin.create', target: { model: 'Admin', id: admin._id }, payload: { email, role } });
     return res.status(201).json({ message: 'admin created', data: safe });
@@ -200,6 +201,10 @@ export const updateAdmin = async (req, res) => {
     if (isSelf && (updates.role || updates.status)) {
       return fail(res, 409, 'self_change', 'You can’t change your own role or status. Ask another super admin.');
     }
+    // Your own password goes through /admin/me, which asks for the current one.
+    if (isSelf && updates.password) {
+      return fail(res, 409, 'self_change', 'Change your own password in Settings.');
+    }
     const losesSuperAdmin = current.role === 'super_admin' && current.status === 'active'
       && ((updates.role && updates.role !== 'super_admin') || updates.status === 'suspended');
     if (losesSuperAdmin && (await otherActiveSuperAdmins(id)) === 0) {
@@ -208,7 +213,13 @@ export const updateAdmin = async (req, res) => {
 
     if (!Object.keys(updates).length) return res.status(200).json({ message: 'no changes', data: current });
 
-    const admin = await Admin.findByIdAndUpdate(id, { $set: updates }, { new: true }).select('-password');
+    if (updates.password) updates.passwordChangedAt = new Date();
+    // A reset also signs them out everywhere, so an old session can't outlive it.
+    const admin = await Admin.findByIdAndUpdate(
+      id,
+      { $set: updates, ...(updates.password ? { $inc: { tokenVersion: 1 } } : {}) },
+      { new: true },
+    ).select('-password -tokenVersion');
 
     const changes = {};
     if (updates.role) changes.role = { from: current.role, to: updates.role };
@@ -219,7 +230,8 @@ export const updateAdmin = async (req, res) => {
       action: 'admin.update',
       target: { model: 'Admin', id },
       payload: {
-        fields: Object.keys(updates),
+        fields: Object.keys(updates).filter((f) => f !== 'passwordChangedAt'),
+        ...(updates.password ? { sessionsEnded: true } : {}),
         changes,
         ...(updates.password ? { passwordReset: true } : {}),
         ...(reason ? { reason } : {}),

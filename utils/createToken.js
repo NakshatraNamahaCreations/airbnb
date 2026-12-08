@@ -16,12 +16,15 @@ const generateToken = (userId, userRoles, email, tokenVersion = 0) => {
   return token;
 };
 
-const generateAdminToken = (res, adminId, email) => {
+// tokenVersion must match Admin.tokenVersion (see authenticateAdmin); raising
+// it on the admin signs out every session issued before.
+const generateAdminToken = (res, adminId, email, tokenVersion = 0) => {
   const token = jwt.sign(
     {
       userId: adminId,
       userRoles: "admin",
       email,
+      tv: tokenVersion,
     },
     process.env.JWT_SECRET,
     { expiresIn: "30d" }

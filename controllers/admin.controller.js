@@ -42,11 +42,12 @@ const adminLogin = async (req, res) => {
     const ok = await bcrypt.compare(String(password), admin.password || '');
     if (!ok) return res.status(401).json({ message: 'invalid credentials' });
 
-    const token = generateAdminToken(res, admin._id, admin.email);
+    const token = generateAdminToken(res, admin._id, admin.email, admin.tokenVersion ?? 0);
     await Admin.updateOne({ _id: admin._id }, { $set: { lastLoginAt: new Date() } });
 
     const safeAdmin = { ...admin.toObject() };
     delete safeAdmin.password;
+    delete safeAdmin.tokenVersion;
 
     return res.status(200).json({ message: 'login successful', data: { token, admin: safeAdmin } });
   } catch (err) {
@@ -61,7 +62,7 @@ const adminLogout = async (req, res) => {
 
 const getMe = async (req, res) => {
   try {
-    const admin = await Admin.findById(req.adminId).select('-password').lean();
+    const admin = await Admin.findById(req.adminId).select('-password -tokenVersion').lean();
     if (!admin) return res.status(404).json({ message: 'admin not found' });
     return res.status(200).json({ message: 'admin profile fetched successfully', data: admin });
   } catch (err) {
@@ -69,25 +70,69 @@ const getMe = async (req, res) => {
   }
 };
 
+/**
+ * PATCH /admin/me — { name?, phone?, password?, currentPassword? }
+ * A new password needs the current one (422 `wrong_password` if it's wrong;
+ * not 401, which the console treats as "signed out"). Changing it signs out
+ * every other session; this browser gets a fresh `token` in the response.
+ */
 const updateMe = async (req, res) => {
   try {
-    const { name, phone, password } = req.body || {};
+    const { name, phone, password, currentPassword } = req.body || {};
     const updates = {};
-    if (typeof name === 'string') updates.name = name;
-    if (typeof phone === 'string') updates.phone = phone;
-    if (typeof password === 'string' && password) {
-      updates.password = await bcrypt.hash(String(password), 10);
+    if (typeof name === 'string') updates.name = name.trim().slice(0, 120);
+    if (typeof phone === 'string') updates.phone = phone.trim().slice(0, 20);
+
+    const changingPassword = typeof password === 'string' && password.length > 0;
+    if (changingPassword) {
+      if (password.length < 8) {
+        return res.status(422).json({ code: 'weak_password', message: 'The new password must be at least 8 characters' });
+      }
+      const current = await Admin.findById(req.adminId).select('password').lean();
+      const ok = current && typeof currentPassword === 'string'
+        && await bcrypt.compare(currentPassword, current.password || '');
+      if (!ok) return res.status(422).json({ code: 'wrong_password', message: 'Your current password is not right' });
+      if (await bcrypt.compare(password, current.password || '')) {
+        return res.status(422).json({ code: 'same_password', message: 'The new password is the same as the current one' });
+      }
+      updates.password = await bcrypt.hash(password, 10);
+      updates.passwordChangedAt = new Date();
     }
 
     const admin = await Admin.findByIdAndUpdate(
       req.adminId,
-      { $set: updates },
+      { $set: updates, ...(changingPassword ? { $inc: { tokenVersion: 1 } } : {}) },
       { new: true },
     ).select('-password');
-
     if (!admin) return res.status(404).json({ message: 'admin not found' });
-    await writeAudit(req, { action: 'admin.self.update', target: { model: 'Admin', id: admin._id }, payload: { fields: Object.keys(updates) } });
-    return res.status(200).json({ message: 'updated', data: admin });
+
+    // Older sessions now fail the version check; keep this browser signed in.
+    const token = changingPassword ? generateAdminToken(res, admin._id, admin.email, admin.tokenVersion) : undefined;
+    const safe = admin.toObject();
+    delete safe.tokenVersion;
+
+    await writeAudit(req, {
+      action: 'admin.self.update',
+      target: { model: 'Admin', id: admin._id },
+      payload: { fields: Object.keys(updates).filter((f) => f !== 'passwordChangedAt'), ...(changingPassword ? { otherSessionsEnded: true } : {}) },
+    });
+    return res.status(200).json({ message: 'updated', data: safe, ...(token ? { token } : {}) });
+  } catch (err) {
+    return res.status(500).json({ message: 'internal_error', details: err?.message });
+  }
+};
+
+/**
+ * POST /admin/me/sign-out-everywhere — ends every session of this admin,
+ * including on other devices, and returns a fresh `token` for this browser.
+ */
+const signOutEverywhere = async (req, res) => {
+  try {
+    const admin = await Admin.findByIdAndUpdate(req.adminId, { $inc: { tokenVersion: 1 } }, { new: true }).select('email tokenVersion');
+    if (!admin) return res.status(404).json({ message: 'admin not found' });
+    const token = generateAdminToken(res, admin._id, admin.email, admin.tokenVersion);
+    await writeAudit(req, { action: 'admin.sessions_revoked', target: { model: 'Admin', id: admin._id }, payload: { by: 'self' } });
+    return res.status(200).json({ message: 'signed out everywhere else', data: { token } });
   } catch (err) {
     return res.status(500).json({ message: 'internal_error', details: err?.message });
   }
@@ -863,7 +908,7 @@ const dashboardOverview = async (req, res) => {
 
 export {
   // auth & self
-  adminLogin, adminLogout, getMe, updateMe,
+  adminLogin, adminLogout, getMe, updateMe, signOutEverywhere,
   // admins: see adminManage.controller.js
   // users
   getUserById, updateUser, suspendUser, activateUser, deleteUser,

@@ -1,7 +1,7 @@
 import express from 'express';
 import { authenticateAdmin, authorizeAdminRoles } from '../middlewares/authMiddleware.js';
 import {
-  adminLogin, adminLogout, getMe, updateMe,
+  adminLogin, adminLogout, getMe, updateMe, signOutEverywhere,
   getUserById, updateUser, suspendUser, activateUser, deleteUser,
   upgradeToHost, downgradeFromHost, getUserBookings, createHost, updateHost,
   approveListing, rejectListing, pauseListing, activateListing,
@@ -49,6 +49,7 @@ router.use(authenticateAdmin);
 router.post('/logout', adminLogout);
 router.get('/me', getMe);
 router.patch('/me', updateMe);
+router.post('/me/sign-out-everywhere', signOutEverywhere);
 
 /* platform settings (host plan, commission, tax, payouts) */
 router.get('/settings', getSettings);

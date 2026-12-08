@@ -166,7 +166,7 @@ curl http://localhost:9000/api/v1/subscriptions/me \
 
 The mobile/admin apps never call this. Razorpay posts events to:
 ```
-POST https://api.stayfinderindia.net/api/v1/payments/razorpay/webhook
+POST https://<your-api-host>/api/v1/payments/razorpay/webhook
 X-Razorpay-Signature: <hex>
 X-Razorpay-Event-Id:  <uuid>
 Content-Type: application/json
@@ -177,7 +177,7 @@ Content-Type: application/json
 We verify HMAC over the **raw body** with `RAZORPAY_WEBHOOK_SECRET` and dedupe on `X-Razorpay-Event-Id`. Events handled today: `payment.captured`, `payment.failed`, `refund.created`, `refund.processed`, `refund.failed`. Unknown events log + 200.
 
 **Dashboard config** — Razorpay Dashboard → Settings → Webhooks:
-- URL: `https://api.stayfinderindia.net/api/v1/payments/razorpay/webhook`
+- URL: `https://<your-api-host>/api/v1/payments/razorpay/webhook`
 - Active events: tick `payment.captured`, `payment.failed`, `refund.created`, `refund.processed`, `refund.failed`.
 - Secret: any strong value — paste the same string into `RAZORPAY_WEBHOOK_SECRET` env var on the server.
 

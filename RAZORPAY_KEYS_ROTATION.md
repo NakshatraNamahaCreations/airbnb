@@ -37,14 +37,16 @@ Rule of thumb: **only `KEY_ID` ever touches the mobile app**. The secret never l
 
 ## 4. Rotate the webhook secret
 
-1. In the Dashboard → **Settings → Webhooks**, edit the existing webhook URL (`https://api.stayfinderindia.net/api/v1/payments/razorpay/webhook`).
-2. Set a new secret (or use "Regenerate"). Copy it.
+1. In the Dashboard → **Settings → Webhooks**, edit the existing webhook URL (`https://<your-api-host>/api/v1/payments/razorpay/webhook`).
+2. Set a new secret (or use "Regenerate"). Copy it. It must be a long random string, for example from `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. **Never use the webhook URL or anything else public as the secret**: anyone who can guess the secret can sign fake events.
 3. Update on the server:
    ```
    RAZORPAY_WEBHOOK_SECRET=<new value>
    ```
 4. Restart the API process.
 5. In the Dashboard, send a **Test Webhook** for `payment.captured`. You should see `200 OK` in our logs and a row in `PaymentEvent`. A 400 means the secret on the server doesn't match the Dashboard.
+
+Since Dec 2026 the server also looks up every webhook payment and refund with the Razorpay API before acting on it, so a forged event is ignored even if the secret leaks. The secret still has to be private: it is the first line of defence.
 
 ## 5. Revoke the old `key_id`
 

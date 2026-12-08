@@ -17,6 +17,11 @@ const adminSchema = mongoose.Schema({
     default: 'active',
   },
   lastLoginAt: { type: Date },
+  // Raised to sign out every existing session (password change, "sign out
+  // everywhere", a super admin's reset). Tokens carry it as `tv`; a token
+  // without one counts as 0, so sessions from before this field still work.
+  tokenVersion: { type: Number, default: 0 },
+  passwordChangedAt: { type: Date },
 }, { timestamps: true });
 
 const Admin = mongoose.model('Admin', adminSchema);
