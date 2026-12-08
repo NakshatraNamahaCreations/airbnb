@@ -105,10 +105,15 @@ const runOnce = async () => {
   try { repaired = await repairEarnings(); }
   catch (err) { apiLogger.error('expiryJob: repairing earnings failed', { err: err.message }); }
 
-  if (bookings || subscriptions || completed || repaired || webhooks) {
-    apiLogger.info('expiryJob swept', { bookings, subscriptions, completed, repaired, webhooks });
+  let released = 0;
+  try { released = await earnings.releaseOrphanedLines(); }
+  catch (err) { apiLogger.error('expiryJob: releasing unclaimed payout lines failed', { err: err.message }); }
+  if (released) apiLogger.warn('expiryJob: gave back earning lines of a payout that was never saved', { lines: released });
+
+  if (bookings || subscriptions || completed || repaired || webhooks || released) {
+    apiLogger.info('expiryJob swept', { bookings, subscriptions, completed, repaired, webhooks, released });
   }
-  return { bookings, subscriptions, completed, repaired, webhooks };
+  return { bookings, subscriptions, completed, repaired, webhooks, released };
 };
 
 let _timer = null;

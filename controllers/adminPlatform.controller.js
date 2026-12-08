@@ -35,8 +35,25 @@ const withPlans = async (settings) => {
     { $project: { n: { $size: '$hosts' } } },
   ]);
   const byId = new Map(counts.map((c) => [String(c._id), c.n]));
+  // Hosts with a plan running right now, each once: on one they bought, or
+  // only on time an admin gave them.
+  const [holders] = await Subscription.aggregate([
+    { $match: {
+      plan: hostPlan.HOST_PLAN_ID,
+      status: 'active',
+      activeUntil: { $gt: now },
+      $or: [{ activeFrom: { $lte: now } }, { activeFrom: { $exists: false } }],
+    } },
+    { $group: { _id: '$userId', bought: { $max: { $cond: [{ $eq: ['$source', 'admin_grant'] }, 0, 1] } } } },
+    { $group: { _id: null, total: { $sum: 1 }, bought: { $sum: '$bought' } } },
+  ]);
   const plans = hostPlanOptions.planOptions(settings);
   return {
+    hostsOnPlan: {
+      total: holders?.total || 0,
+      bought: holders?.bought || 0,
+      givenOnly: (holders?.total || 0) - (holders?.bought || 0),
+    },
     settings: { ...settings, hostPlan: { ...settings.hostPlan, plans } },
     hostPlanQuote: hostPlan.quote(settings),
     hostPlanQuotes: hostPlan.quotes(settings, { includeOffSale: true })

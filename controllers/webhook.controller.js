@@ -10,6 +10,7 @@ import Payment from '../models/payment.model.js';
 import bookingLifecycle from '../services/bookingLifecycle.service.js';
 import hostPlan from '../services/hostPlan.service.js';
 import razorpayService from '../services/razorpay.service.js';
+import paymentRefunds from '../services/paymentRefunds.service.js';
 
 /**
  * POST /api/v1/payments/razorpay/webhook
@@ -153,9 +154,11 @@ const handleEvent = async (eventType, payload) => {
       return handlePaymentFailed(payload);
     case 'refund.created':
     case 'refund.processed':
-      return handleRefundProcessed(payload);
     case 'refund.failed':
-      return handleRefundFailed(payload);
+      // One path for all three: Razorpay's current status of the refund
+      // decides, not the event's name (a late refund.created can arrive after
+      // the refund failed).
+      return handleRefundEvent(payload);
     default:
       apiLogger.info('webhook event ignored', { eventType });
       return;
@@ -299,22 +302,43 @@ const handlePaymentFailed = async (payload) => {
     sub.status = 'failed';
     await sub.save();
   }
+  // Keep a record of the failed attempt, with who tried to pay and how much
+  // (both required on a Payment). An order that is neither ours nor known
+  // gets no record.
+  const owner = booking
+    ? { userId: booking.guestId, amount: booking.amountPaise, currency: booking.currency || 'INR' }
+    : sub ? { userId: sub.userId, amount: sub.amountPaise, currency: sub.currency || 'INR' } : null;
+  const set = {
+    status: 'failed',
+    provider: 'razorpay',
+    razorpayOrderId,
+    razorpayPaymentId,
+    failureReason: error_description || 'unknown',
+  };
+  if (!owner) {
+    await Payment.updateOne({ razorpayPaymentId }, { $set: set });
+    return;
+  }
   await Payment.findOneAndUpdate(
     { razorpayPaymentId },
-    {
-      $set: {
-        status: 'failed',
-        provider: 'razorpay',
-        razorpayOrderId,
-        razorpayPaymentId,
-        failureReason: error_description || 'unknown',
-      },
-    },
-    { upsert: true, new: true },
+    { $set: set, $setOnInsert: owner },
+    { upsert: true, new: true, runValidators: true },
   );
 };
 
-const handleRefundProcessed = async (payload) => {
+/**
+ * refund.created / refund.processed / refund.failed.
+ *
+ * Records the refund (one started in the Razorpay dashboard is new to us) or
+ * its new status on the Payment, then brings the booking or host plan in line
+ * with the Payment. That second step reads only the Payment's current state,
+ * so a retry after a half-finished run completes it.
+ *
+ * A failed refund comes off the money refunded and is flagged as still owed;
+ * the guest's refund total and the host's share don't change. A refund sent
+ * after it (from the admin panel or the Razorpay dashboard) replaces it.
+ */
+const handleRefundEvent = async (payload) => {
   const r = payload?.refund?.entity;
   if (!r) return;
   const real = await realRefund(r.payment_id, r.id);
@@ -323,61 +347,39 @@ const handleRefundProcessed = async (payload) => {
   const { id: refundId, payment_id: razorpayPaymentId, amount, status } = real;
   const notes = real.notes || r.notes;
 
-  // Refunds started from our own API are already recorded; one started in the
-  // Razorpay dashboard is recorded here. Either way it is counted once.
-  const isNew = await bookingLifecycle.recordRefundOnPayment({
+  const recorded = await paymentRefunds.applyRefund({
     razorpayPaymentId,
     refundId,
     amountPaise: amount,
     reason: notes?.reason || '',
     status,
   });
-  if (!isNew) {
-    await Payment.findOneAndUpdate(
-      { razorpayPaymentId, 'refunds.refundId': refundId },
-      { $set: { 'refunds.$.status': status } },
-    );
+  if (!recorded) {
+    apiLogger.warn('webhook refund for a payment we have no record of', { razorpayPaymentId, refundId });
+    return;
+  }
+  const { payment, failedNow } = recorded;
+  if (failedNow || (status === 'failed' && recorded.isNew)) {
+    apiLogger.error('refund failed at Razorpay — needs to be sent again', {
+      razorpayPaymentId, refundId, amountPaise: amount, bookingId: payment.bookingId ? String(payment.bookingId) : null,
+    });
   }
 
-  // A host-plan payment refunded from the Razorpay dashboard: same rules as
-  // an admin refund (a full refund ends that plan period).
-  const paid = await Payment.findOne({ razorpayPaymentId }).lean();
-  if (paid?.meta?.kind === 'subscription' && paid.meta.subscriptionId) {
-    await hostPlan.applyRefund({ subscriptionId: paid.meta.subscriptionId, totalRefundedPaise: paid.refundedAmount || 0 });
+  // A host-plan payment: same rules as an admin refund (a full refund ends
+  // that plan period). A failed refund is still owed, so it still counts.
+  if (payment.meta?.kind === 'subscription' && payment.meta.subscriptionId) {
+    await hostPlan.applyRefund({
+      subscriptionId: payment.meta.subscriptionId,
+      totalRefundedPaise: paymentRefunds.intendedRefundPaise(payment),
+    });
     return;
   }
 
-  // Mirror onto booking. The Payment record is the single total of refunds.
-  const booking = await Booking.findOne({ razorpayPaymentId });
-  if (booking) {
-    await Booking.updateOne({ _id: booking._id }, { $set: { refundStatus: status, razorpayRefundId: refundId } });
-    // A refund we didn't start (e.g. from the Razorpay dashboard) also changes
-    // what the host is owed. Ours were already settled when we made them.
-    if (isNew) await bookingLifecycle.resettleAfterRefund(booking._id);
-    else {
-      const payment = await Payment.findOne({ razorpayPaymentId }).lean();
-      if (payment) await Booking.updateOne({ _id: booking._id }, { $set: { refundAmountPaise: payment.refundedAmount || 0 } });
-    }
-  }
-};
-
-const handleRefundFailed = async (payload) => {
-  const r = payload?.refund?.entity;
-  if (!r) return;
-  const real = await realRefund(r.payment_id, r.id);
-  if (!real || real.status !== 'failed') {
-    if (real) apiLogger.warn('webhook refund.failed but Razorpay says otherwise, ignored', { refundId: r.id, realStatus: real.status });
-    return;
-  }
-  await Payment.findOneAndUpdate(
-    { 'refunds.refundId': r.id },
-    { $set: { 'refunds.$.status': 'failed' } },
-  );
-  const booking = await Booking.findOne({ razorpayRefundId: r.id });
-  if (booking) {
-    booking.refundStatus = 'failed';
-    await booking.save();
-  }
+  // The booking: by the payment's own link, not by its latest refund id.
+  const booking = payment.bookingId
+    ? await Booking.findById(payment.bookingId).select('_id').lean()
+    : await Booking.findOne({ razorpayPaymentId }).select('_id').lean();
+  if (booking) await bookingLifecycle.resettleAfterRefund(booking._id);
 };
 
 export { razorpayWebhook, retryFailedEvents };

@@ -6,6 +6,7 @@
  * adds an adjustment line). An admin then pays everything due to a host in one
  * payout and records the bank reference.
  */
+import mongoose from 'mongoose';
 import HostEarning from '../models/hostEarning.model.js';
 import Payout from '../models/payout.model.js';
 import User from '../models/user.model.js';
@@ -112,7 +113,12 @@ const summaryFor = async (hostId, now = new Date()) => {
 
 /**
  * Pay a host everything due to them now, as one payout.
- * Lines are claimed atomically, so two admins can't pay the same line twice.
+ *
+ * Lines are claimed atomically under a new payout id, so two admins can't pay
+ * the same line twice. The Payout itself is written only after the lines are
+ * claimed and added up, so it is never saved with a wrong amount. If the
+ * server stops in between, the lines point at a payout that doesn't exist;
+ * releaseOrphanedLines (run by the scheduled job) gives them back.
  */
 const createPayout = async ({ hostId, adminId, note, now = new Date() }) => {
   const host = await User.findById(hostId)
@@ -123,37 +129,67 @@ const createPayout = async ({ hostId, adminId, note, now = new Date() }) => {
   if (!bank?.accountLast4) throw new ValidationError('NO_BANK_ACCOUNT', 'This host has not added a bank account');
   if (!bank.verified) throw new ValidationError('BANK_NOT_VERIFIED', 'Verify the host\'s bank account before paying them');
 
-  const payout = await Payout.create({
-    hostId,
-    amountPaise: 1, // set below, once the lines are claimed
-    status: 'pending',
-    bank: { holderName: bank.holderName, accountLast4: bank.accountLast4, ifsc: bank.ifsc },
-    note: note || '',
-    createdByAdminId: adminId,
-  });
-
+  const payoutId = new mongoose.Types.ObjectId();
   await HostEarning.updateMany(
     { hostId, status: 'open', payableFrom: { $lte: now } },
-    { $set: { status: 'in_payout', payoutId: payout._id } },
+    { $set: { status: 'in_payout', payoutId } },
   );
-  const claimed = await HostEarning.find({ payoutId: payout._id, status: 'in_payout' });
+  const claimed = await HostEarning.find({ payoutId, status: 'in_payout' });
   const amount = sum(claimed);
+  const release = () => HostEarning.updateMany(
+    { payoutId, status: 'in_payout' },
+    { $set: { status: 'open' }, $unset: { payoutId: 1 } },
+  );
 
   if (claimed.length === 0 || amount <= 0) {
     // Nothing due, or refunds outweigh earnings: leave everything for later.
-    await HostEarning.updateMany(
-      { payoutId: payout._id, status: 'in_payout' },
-      { $set: { status: 'open' }, $unset: { payoutId: 1 } },
-    );
-    await Payout.deleteOne({ _id: payout._id });
+    await release();
     throw new ValidationError(
       'NOTHING_TO_PAY',
       claimed.length === 0 ? 'Nothing is due to this host yet' : 'Refunds outweigh earnings: nothing is due to this host yet',
     );
   }
 
-  await Payout.updateOne({ _id: payout._id }, { $set: { amountPaise: amount, lineCount: claimed.length } });
-  return Payout.findById(payout._id);
+  try {
+    return await Payout.create({
+      _id: payoutId,
+      hostId,
+      amountPaise: amount,
+      lineCount: claimed.length,
+      status: 'pending',
+      bank: { holderName: bank.holderName, accountLast4: bank.accountLast4, ifsc: bank.ifsc },
+      note: note || '',
+      createdByAdminId: adminId,
+    });
+  } catch (err) {
+    await release();
+    throw err;
+  }
+};
+
+/** Lines older than this, claimed by a payout that was never saved, are given back. */
+const ORPHAN_AFTER_MS = 10 * 60 * 1000;
+
+/**
+ * Give back lines claimed by a payout that was never saved (the server
+ * stopped part-way through createPayout). Only payout ids older than
+ * ORPHAN_AFTER_MS are touched (an ObjectId records when it was made), so a
+ * payout being created right now is left alone. Returns how many lines.
+ */
+const releaseOrphanedLines = async (now = new Date()) => {
+  const lines = await HostEarning.find({ status: 'in_payout' }).select('payoutId').lean();
+  const ids = [...new Set(lines.map((l) => String(l.payoutId || '')))];
+  let released = 0;
+  for (const id of ids) {
+    const old = !id || now.getTime() - new mongoose.Types.ObjectId(id).getTimestamp().getTime() > ORPHAN_AFTER_MS;
+    if (!old || (id && await Payout.findById(id).select('_id').lean())) continue;
+    const res = await HostEarning.updateMany(
+      { status: 'in_payout', payoutId: id ? new mongoose.Types.ObjectId(id) : { $exists: false } },
+      { $set: { status: 'open' }, $unset: { payoutId: 1 } },
+    );
+    released += res.modifiedCount || 0;
+  }
+  return released;
 };
 
 /** The transfer was made: record the bank reference. */
@@ -191,6 +227,7 @@ export default {
   applyCancellation,
   summaryFor,
   createPayout,
+  releaseOrphanedLines,
   markPaid,
   cancelPayout,
 };

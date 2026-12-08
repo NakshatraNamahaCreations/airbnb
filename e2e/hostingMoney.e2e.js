@@ -1099,7 +1099,7 @@ test('payments list: tabs agree with their counts, test records kept apart, no s
   await Payment.collection.insertOne({ userId: guest._id, amount: 362 });
 
   const s = (await call('GET', '/admin/payments/summary', adminToken)).body.data;
-  for (const view of ['all', 'bookings', 'plans', 'refunded', 'failed', 'test']) {
+  for (const view of ['all', 'bookings', 'plans', 'refunded', 'owed', 'failed', 'test']) {
     const r = await call('GET', `/admin/payments?view=${view}&limit=100`, adminToken);
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.equal(r.body.pagination.total, s.views[view], `tab ${view}`);
@@ -1145,11 +1145,15 @@ test('payments list: tabs agree with their counts, test records kept apart, no s
   assert.equal(testDet.refund.refundablePaise, 0);
   assert.match(testDet.refund.blockedReason, /Not a Razorpay payment/);
 
-  // A refund Razorpay failed: still counted as refunded, so the page says it can't be re-sent here.
-  const failedRefundPay = await Payment.create({ userId: guest._id, amount: 20000, status: 'refunded', refundedAmount: 20000, razorpayPaymentId: 'pay_refund_failed_e2e', refunds: [{ refundId: 'rfnd_x', amount: 20000, status: 'failed' }] });
+  // A refund Razorpay failed: not counted as refunded, owed, and can be sent again from here.
+  const failedRefundPay = await Payment.create({ userId: guest._id, amount: 20000, status: 'captured', refundedAmount: 0, refundOwedPaise: 20000, razorpayPaymentId: 'pay_refund_failed_e2e', refunds: [{ refundId: 'rfnd_x', amount: 20000, status: 'failed', failedAt: new Date() }] });
   const frd = (await call('GET', `/admin/payments/${failedRefundPay._id}`, adminToken)).body.data;
   assert.equal(frd.refund.failedRefundPaise, 20000);
-  assert.match(frd.refund.blockedReason, /failed refund/);
+  assert.equal(frd.refund.owedPaise, 20000);
+  assert.equal(frd.refund.refundablePaise, 20000);
+  assert.equal(frd.refund.blockedReason, null);
+  const owedTab = (await call('GET', '/admin/payments?view=owed', adminToken)).body.data;
+  assert.ok(owedTab.some((p) => p.razorpayPaymentId === 'pay_refund_failed_e2e' && p.refundOwedPaise === 20000 && p.refunds.stuck === 1));
   // Other admin roles don't get the history.
   const sup = await Admin.findOne({ role: 'support' });
   const supToken = jwt.sign({ userId: sup._id, userRoles: 'admin', email: sup.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
@@ -1565,6 +1569,134 @@ test('webhook: when Razorpay can\'t be reached the event is kept and retried, th
   assert.equal((await Booking.findById(order.bookingId).lean()).status, 'confirmed');
 });
 
+/** A booking's earning lines, as [kind, amount, status], to compare before and after. */
+const earningState = async (bookingId) => (await HostEarning.find({ bookingId }).sort({ createdAt: 1 }).lean())
+  .map((e) => [e.kind, e.amountPaise, e.status]);
+
+test('refund failed: taken off what was refunded, kept as owed, and sending it again from the payment page replaces it', async () => {
+  const { order, paid } = await paidBooking();
+  let r = await call('POST', `/admin/bookings/${order.bookingId}/cancel`, adminToken, { reason: 'host unavailable' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const refund = gateway.refunds.at(-1);
+  assert.equal(refund.payment_id, paid.razorpayPaymentId);
+  const cancelled = await Booking.findById(order.bookingId).lean();
+  const total = cancelled.refundAmountPaise;
+  assert.ok(total > 0);
+  const notes = cancelled.invoices.creditNotes.length;
+  assert.ok(notes >= 1, 'tax is on: the refund has a credit note');
+  const earningsBefore = await earningState(order.bookingId);
+
+  // Razorpay fails the refund.
+  refund.status = 'failed';
+  assert.equal(await sendSignedWebhook({ event: 'refund.failed', created_at: 20, payload: { refund: { entity: { ...refund } } } }, 'evt_refund_failed_1'), 200);
+  let p = await PaymentModel.findOne({ razorpayPaymentId: paid.razorpayPaymentId }).lean();
+  assert.deepEqual([p.refundedAmount, p.status, p.refundOwedPaise], [0, 'captured', total]);
+  let b = await Booking.findById(order.bookingId).lean();
+  assert.deepEqual([b.refundStatus, b.refundOwedPaise, b.refundAmountPaise], ['failed', total, total], 'still owed to the guest in full');
+  assert.equal(b.invoices.creditNotes.length, notes);
+  assert.deepEqual(await earningState(order.bookingId), earningsBefore, 'the host\'s share doesn\'t move with a failed refund');
+
+  // The same failure again, and a refund.created that arrives late: nothing more changes.
+  await sendSignedWebhook({ event: 'refund.failed', created_at: 21, payload: { refund: { entity: { ...refund } } } }, 'evt_refund_failed_2');
+  await sendSignedWebhook({ event: 'refund.created', created_at: 19, payload: { refund: { entity: { ...refund, status: 'pending' } } } }, 'evt_refund_created_late');
+  p = await PaymentModel.findOne({ razorpayPaymentId: paid.razorpayPaymentId }).lean();
+  assert.deepEqual([p.refundedAmount, p.status, p.refundOwedPaise], [0, 'captured', total]);
+
+  // Admins see it as owed, and can refund it again here.
+  const det = (await call('GET', `/admin/payments/${p._id}`, adminToken)).body.data;
+  assert.deepEqual([det.refund.owedPaise, det.refund.refundablePaise, det.refund.blockedReason], [total, p.amount, null]);
+  const summary = (await call('GET', '/admin/payments/summary', adminToken)).body.data;
+  assert.ok(summary.refundsNeedingAttention >= 1);
+  const bookingRow = (await call('GET', `/admin/bookings?q=${order.bookingId}`, adminToken)).body.data.find((x) => String(x._id) === String(order.bookingId));
+  assert.ok(bookingRow, 'the booking is found by its id');
+  assert.deepEqual([bookingRow.money.refundOwedPaise, bookingRow.money.refundStatus], [total, 'failed']);
+
+  r = await call('POST', `/admin/payments/${p._id}/refund`, adminToken, { amount: total, reason: 'sent again', bearer: 'host' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  p = await PaymentModel.findOne({ razorpayPaymentId: paid.razorpayPaymentId }).lean();
+  assert.deepEqual([p.refundedAmount, p.refundOwedPaise], [total, 0]);
+  b = await Booking.findById(order.bookingId).lean();
+  assert.deepEqual([b.refundStatus, b.refundOwedPaise, b.refundAmountPaise, b.platformBorneRefundPaise || 0], ['processed', 0, total, 0]);
+  assert.equal(b.invoices.creditNotes.length, notes, 'sending it again issues no second credit note');
+  assert.deepEqual(await earningState(order.bookingId), earningsBefore);
+});
+
+test('refund failed, then sent again from the Razorpay dashboard: counted once, and the platform still pays for it', async () => {
+  const { order, paid } = await paidBooking();
+  const pay = await PaymentModel.findOne({ razorpayPaymentId: paid.razorpayPaymentId }).lean();
+  let r = await call('POST', `/admin/payments/${pay._id}/refund`, adminToken, { amount: 10000, reason: 'goodwill', bearer: 'platform' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const refund = gateway.refunds.at(-1);
+  const b0 = await Booking.findById(order.bookingId).lean();
+  assert.equal(b0.platformBorneRefundPaise, 10000);
+  const hostShare = b0.pricing.settlement.hostPayoutPaise;
+  assert.equal(hostShare, b0.pricing.hostPayoutPaise, 'the platform pays: the host keeps their share');
+  const notes = b0.invoices.creditNotes.length;
+
+  refund.status = 'failed';
+  await sendSignedWebhook({ event: 'refund.failed', created_at: 30, payload: { refund: { entity: { ...refund } } } }, 'evt_refund_failed_3');
+  let b = await Booking.findById(order.bookingId).lean();
+  assert.deepEqual([b.refundOwedPaise, b.refundAmountPaise, b.platformBorneRefundPaise, b.pricing.settlement.hostPayoutPaise], [10000, 10000, 10000, hostShare]);
+
+  // Sent again from the Razorpay dashboard: we only hear of it by webhook.
+  const resend = { id: 'rfnd_dashboard_resend', payment_id: paid.razorpayPaymentId, amount: 10000, status: 'processed' };
+  gateway.refunds.push(resend);
+  await sendSignedWebhook({ event: 'refund.processed', created_at: 31, payload: { refund: { entity: { ...resend } } } }, 'evt_refund_resend');
+  const p = await PaymentModel.findOne({ razorpayPaymentId: paid.razorpayPaymentId }).lean();
+  assert.deepEqual([p.refundedAmount, p.refundOwedPaise, p.status, p.refunds.length], [10000, 0, 'partially_refunded', 2]);
+  b = await Booking.findById(order.bookingId).lean();
+  assert.deepEqual(
+    [b.refundStatus, b.refundOwedPaise, b.refundAmountPaise, b.platformBorneRefundPaise, b.pricing.settlement.hostPayoutPaise, b.razorpayRefundId],
+    ['processed', 0, 10000, 10000, hostShare, 'rfnd_dashboard_resend'],
+  );
+  assert.equal(b.invoices.creditNotes.length, notes, 'no second credit note');
+});
+
+test('webhook: a failed payment is recorded with who tried to pay and how much; an order that isn\'t ours gets no record', async () => {
+  const bad = await freshOrder();
+  gateway.payments.set('pay_declined_2', { id: 'pay_declined_2', order_id: bad.orderId, amount: bad.amount, status: 'failed' });
+  await sendSignedWebhook({
+    event: 'payment.failed', created_at: 40,
+    payload: { payment: { entity: { id: 'pay_declined_2', order_id: bad.orderId, error_description: 'card declined' } } },
+  }, 'evt_failed_recorded');
+  const row = await PaymentModel.findOne({ razorpayPaymentId: 'pay_declined_2' }).lean();
+  assert.deepEqual([String(row.userId), row.amount, row.status, row.failureReason], [String(guest._id), bad.amount, 'failed', 'card declined']);
+
+  gateway.payments.set('pay_stranger_1', { id: 'pay_stranger_1', order_id: 'order_not_ours', amount: 500, status: 'failed' });
+  await sendSignedWebhook({
+    event: 'payment.failed', created_at: 41,
+    payload: { payment: { entity: { id: 'pay_stranger_1', order_id: 'order_not_ours' } } },
+  }, 'evt_failed_stranger');
+  assert.equal(await PaymentModel.countDocuments({ razorpayPaymentId: 'pay_stranger_1' }), 0);
+});
+
+test('a listing with bookings can\'t be deleted, by its host or an admin; one with only unpaid checkouts can', async () => {
+  // The main listing has paid bookings.
+  let r = await call('DELETE', `/listings/me/${listingId}`, hostToken);
+  assert.deepEqual([r.status, r.body.code], [409, 'listing_has_bookings']);
+  r = await call('DELETE', `/listings/${listingId}`, adminToken);
+  assert.deepEqual([r.status, r.body.code], [409, 'listing_has_bookings']);
+  assert.ok(await Listing.exists({ _id: listingId }));
+
+  // A listing whose only checkout was never paid: deleting is fine.
+  const { insertedId: spare } = await Listing.collection.insertOne({ hostId: host._id, title: 'Spare room', status: 'paused', createdAt: new Date() });
+  await Booking.collection.insertOne({ listingId: spare, guestId: guest._id, hostId: host._id, status: 'expired', createdAt: new Date() });
+  r = await call('DELETE', `/listings/me/${spare}`, hostToken);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  // A checkout still open blocks it.
+  const { insertedId: other } = await Listing.collection.insertOne({ hostId: host._id, title: 'Other room', status: 'active', createdAt: new Date() });
+  await Booking.collection.insertOne({ listingId: other, guestId: guest._id, hostId: host._id, status: 'pending_payment', createdAt: new Date() });
+  assert.equal((await call('DELETE', `/listings/${other}`, adminToken)).status, 409);
+});
+
+test('dashboard: every booking is in exactly one group, old statuses included', async () => {
+  const d = (await call('GET', '/admin/dashboard/overview', adminToken)).body.data.bookings;
+  assert.equal(d.upcoming + d.completed + d.cancelled + d.unpaid, d.total);
+  assert.equal(d.upcoming, await Booking.countDocuments({ status: { $in: ['confirmed', 'accepted'] } }));
+  assert.ok(d.upcoming > 0 && d.cancelled > 0 && d.unpaid > 0);
+  assert.equal('pending' in d || 'accepted' in d || 'rejected' in d, false);
+});
+
 test('admin listing writes and image uploads: support is refused, admins are audited', async () => {
   const sup = await Admin.findOne({ role: 'support' });
   const supToken = jwt.sign({ userId: sup._id, userRoles: 'admin', email: sup.email }, process.env.JWT_SECRET, { expiresIn: '1h' });
@@ -1908,4 +2040,154 @@ test('security headers on; local development origins refused unless NODE_ENV is 
   }
   r = await callFrom('192.0.2.202', 'GET', '/subscriptions/plan', undefined, { Origin: 'https://stay-finder-admin-panel.netlify.app' });
   assert.equal(r.headers.get('access-control-allow-origin'), 'https://stay-finder-admin-panel.netlify.app');
+});
+
+/* ------------------------- admin accounts and sessions ------------------------ */
+// Moved here from manual checks. Each test uses its own admins and its own
+// address, so the suite's main admin is never signed out and sign-in limits
+// don't add up across tests.
+
+const asAdmin = (ip, method, path, token, body) =>
+  callFrom(ip, method, path, body, token ? { Authorization: `Bearer ${token}` } : {});
+
+test('admin sessions: a password change or "sign out everywhere" ends the other sessions; suspension wins', async () => {
+  const bcrypt = (await import('bcryptjs')).default;
+  const ip = '192.0.2.150';
+  const email = 'sessions@e2e.test';
+  await Admin.create({ name: 'Sessions', email, password: await bcrypt.hash('First#Pass1', 10), role: 'super_admin', status: 'active' });
+  const other = await Admin.create({ name: 'Other', email: 'other-sessions@e2e.test', password: await bcrypt.hash('Other#Pass1', 10), role: 'admin', status: 'active' });
+
+  // Tokens made before sessions had versions still work (the suite's own admin token is one).
+  assert.equal((await asAdmin(ip, 'GET', '/admin/me', adminToken)).status, 200);
+
+  let r = await asAdmin(ip, 'POST', '/admin/login', null, { email, password: 'First#Pass1' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal('tokenVersion' in r.body.data.admin, false);
+  const deviceA = r.body.data.token;
+  r = await asAdmin(ip, 'POST', '/admin/login', null, { email: email.toUpperCase(), password: 'First#Pass1' });
+  assert.equal(r.status, 200, 'the email is matched in any letter case');
+  const deviceB = r.body.data.token;
+
+  // Password changes need the current password; refusals don't sign anyone out.
+  r = await asAdmin(ip, 'PATCH', '/admin/me', deviceA, { password: 'NewPass#123', currentPassword: 'wrong' });
+  assert.deepEqual([r.status, r.body.code], [422, 'wrong_password']);
+  r = await asAdmin(ip, 'PATCH', '/admin/me', deviceA, { password: 'NewPass#123' });
+  assert.deepEqual([r.status, r.body.code], [422, 'wrong_password']);
+  r = await asAdmin(ip, 'PATCH', '/admin/me', deviceA, { password: 'short', currentPassword: 'First#Pass1' });
+  assert.deepEqual([r.status, r.body.code], [422, 'weak_password']);
+  r = await asAdmin(ip, 'PATCH', '/admin/me', deviceA, { password: 'First#Pass1', currentPassword: 'First#Pass1' });
+  assert.deepEqual([r.status, r.body.code], [422, 'same_password']);
+  assert.equal((await asAdmin(ip, 'GET', '/admin/me', deviceB)).status, 200);
+
+  // Name and phone save without a password.
+  r = await asAdmin(ip, 'PATCH', '/admin/me', deviceA, { name: 'Sessions Admin', phone: '' });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.token, undefined);
+
+  // The right password: this browser gets a new token, every other session ends.
+  r = await asAdmin(ip, 'PATCH', '/admin/me', deviceA, { password: 'NewPass#123', currentPassword: 'First#Pass1' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const deviceA2 = r.body.token;
+  assert.ok(deviceA2 && r.body.data.passwordChangedAt);
+  assert.equal((await asAdmin(ip, 'GET', '/admin/me', deviceA2)).status, 200);
+  r = await asAdmin(ip, 'GET', '/admin/me', deviceB);
+  assert.deepEqual([r.status, r.body.code], [401, 'session_revoked']);
+  assert.equal((await asAdmin(ip, 'GET', '/admin/me', deviceA)).status, 401);
+  assert.equal((await asAdmin(ip, 'POST', '/admin/login', null, { email, password: 'First#Pass1' })).status, 401);
+  r = await asAdmin(ip, 'POST', '/admin/login', null, { email, password: 'NewPass#123' });
+  assert.equal(r.status, 200);
+  const deviceC = r.body.data.token;
+
+  // Sign out everywhere else.
+  r = await asAdmin(ip, 'POST', '/admin/me/sign-out-everywhere', deviceA2);
+  assert.equal(r.status, 200);
+  const deviceA3 = r.body.data.token;
+  assert.equal((await asAdmin(ip, 'GET', '/admin/me', deviceA3)).status, 200);
+  assert.equal((await asAdmin(ip, 'GET', '/admin/me', deviceC)).status, 401);
+
+  // A super admin resetting someone's password signs them out; not your own from here.
+  r = await asAdmin(ip, 'POST', '/admin/login', null, { email: 'other-sessions@e2e.test', password: 'Other#Pass1' });
+  const otherToken = r.body.data.token;
+  r = await asAdmin(ip, 'PATCH', `/admin/admins/${other._id}`, deviceA3, { password: 'Reset#Pass99' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal('tokenVersion' in r.body.data, false);
+  assert.equal((await asAdmin(ip, 'GET', '/admin/me', otherToken)).status, 401);
+  const self = await Admin.findOne({ email }).lean();
+  r = await asAdmin(ip, 'PATCH', `/admin/admins/${self._id}`, deviceA3, { password: 'Another#Pass1' });
+  assert.deepEqual([r.status, r.body.code], [409, 'self_change']);
+
+  // Suspension wins over a valid session and the right password.
+  r = await asAdmin(ip, 'POST', '/admin/login', null, { email: 'other-sessions@e2e.test', password: 'Reset#Pass99' });
+  const otherAgain = r.body.data.token;
+  await asAdmin(ip, 'PATCH', `/admin/admins/${other._id}`, deviceA3, { status: 'suspended', reason: 'test' });
+  assert.equal((await asAdmin(ip, 'POST', '/admin/login', null, { email: 'other-sessions@e2e.test', password: 'Reset#Pass99' })).status, 403);
+  assert.equal((await asAdmin(ip, 'GET', '/admin/me', otherAgain)).status, 403);
+
+  // The audit log has the password change and the sign-out, never the password.
+  r = await asAdmin(ip, 'GET', '/admin/audit-logs?category=admins&limit=50', deviceA3);
+  assert.ok(r.body.data.some((e) => e.action === 'admin.sessions_revoked'));
+  assert.ok(r.body.data.some((e) => e.action === 'admin.self.update' && e.payload.fields.includes('password')));
+  assert.ok(!/NewPass#123|Reset#Pass99/.test(JSON.stringify(r.body.data)));
+});
+
+test('admin management: no changing your own role or status, no duplicate emails, audited without passwords, plain admins refused', async () => {
+  const bcrypt = (await import('bcryptjs')).default;
+  const ip = '192.0.2.151';
+  const boss = await Admin.create({ name: 'Boss', email: 'boss@e2e.test', password: await bcrypt.hash('Boss#Pass1', 10), role: 'super_admin', status: 'active' });
+  const peer = await Admin.create({ name: 'Peer', email: 'peer@e2e.test', password: await bcrypt.hash('Peer#Pass1', 10), role: 'super_admin', status: 'active' });
+  const ops = await Admin.create({ name: 'Ops', email: 'ops@e2e.test', password: await bcrypt.hash('Ops#Pass1', 10), role: 'admin', status: 'active' });
+  const me = (await asAdmin(ip, 'POST', '/admin/login', null, { email: 'boss@e2e.test', password: 'Boss#Pass1' })).body.data.token;
+  const opsToken = (await asAdmin(ip, 'POST', '/admin/login', null, { email: 'ops@e2e.test', password: 'Ops#Pass1' })).body.data.token;
+
+  let r = await asAdmin(ip, 'GET', '/admin/admins/summary', me);
+  assert.equal(r.status, 200);
+  assert.ok(r.body.data.byRole.super_admin.active >= 2);
+  r = await asAdmin(ip, 'GET', '/admin/admins', me);
+  assert.equal(r.body.data[0].role, 'super_admin');
+  assert.ok(r.body.data.every((a) => !('password' in a)));
+
+  for (const change of [{ role: 'admin' }, { status: 'suspended' }]) {
+    r = await asAdmin(ip, 'PATCH', `/admin/admins/${boss._id}`, me, change);
+    assert.deepEqual([r.status, r.body.code], [409, 'self_change'], JSON.stringify(change));
+  }
+  r = await asAdmin(ip, 'DELETE', `/admin/admins/${boss._id}`, me);
+  assert.deepEqual([r.status, r.body.code], [409, 'self_change']);
+  assert.equal((await asAdmin(ip, 'PATCH', `/admin/admins/${boss._id}`, me, { name: 'Boss', phone: '+91 98450 11111' })).status, 200);
+
+  r = await asAdmin(ip, 'POST', '/admin/admins', me, { email: 'OPS@e2e.test', password: 'Abcdefgh1!', name: 'Dup', role: 'support' });
+  assert.deepEqual([r.status, r.body.code], [409, 'admin_exists']);
+  r = await asAdmin(ip, 'POST', '/admin/admins', me, { email: 'new@e2e.test', password: 'short', name: 'New', role: 'support' });
+  assert.deepEqual([r.status, r.body.code], [422, 'weak_password']);
+  r = await asAdmin(ip, 'POST', '/admin/admins', me, { email: '  New.Person@e2e.test ', password: 'Abcdefgh1!', name: 'New Person', role: 'support' });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.equal(r.body.data.email, 'New.Person@e2e.test');
+  assert.equal(r.body.data.password, undefined);
+  const newId = r.body.data._id;
+
+  r = await asAdmin(ip, 'PATCH', `/admin/admins/${newId}`, me, { role: 'admin', password: 'Zyxwvut9#k', reason: 'Promoted' });
+  assert.equal(r.status, 200);
+  r = await asAdmin(ip, 'GET', `/admin/audit-logs?action=admin.update&targetId=${newId}`, me);
+  const entry = r.body.data[0];
+  assert.deepEqual([entry.payload.changes.role.from, entry.payload.changes.role.to, entry.payload.passwordReset], ['support', 'admin', true]);
+  assert.ok(!JSON.stringify(entry.payload).includes('Zyxwvut9'));
+
+  // The other super admin can be demoted while you are still one, and back.
+  assert.equal((await asAdmin(ip, 'PATCH', `/admin/admins/${peer._id}`, me, { role: 'admin' })).status, 200);
+  assert.equal((await asAdmin(ip, 'PATCH', `/admin/admins/${peer._id}`, me, { role: 'super_admin' })).status, 200);
+
+  // Suspending stops an open session at once; reactivating restores it.
+  assert.equal((await asAdmin(ip, 'PATCH', `/admin/admins/${ops._id}`, me, { status: 'suspended', reason: 'Laptop lost' })).status, 200);
+  assert.equal((await asAdmin(ip, 'GET', '/admin/me', opsToken)).status, 403);
+  assert.equal((await asAdmin(ip, 'PATCH', `/admin/admins/${ops._id}`, me, { status: 'active' })).status, 200);
+  assert.equal((await asAdmin(ip, 'GET', '/admin/me', opsToken)).status, 200);
+
+  // A plain admin can't manage admins.
+  assert.equal((await asAdmin(ip, 'GET', '/admin/admins', opsToken)).status, 403);
+  assert.equal((await asAdmin(ip, 'GET', '/admin/admins/summary', opsToken)).status, 403);
+  assert.equal((await asAdmin(ip, 'PATCH', `/admin/admins/${peer._id}`, opsToken, { role: 'admin' })).status, 403);
+
+  // Removed admins keep their audit history, labelled.
+  assert.equal((await asAdmin(ip, 'DELETE', `/admin/admins/${newId}`, me)).status, 200);
+  r = await asAdmin(ip, 'GET', `/admin/audit-logs?targetId=${newId}`, me);
+  assert.ok(r.body.data.length >= 3 && r.body.data.every((e) => e.targetLabel));
 });

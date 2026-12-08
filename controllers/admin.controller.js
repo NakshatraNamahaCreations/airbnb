@@ -13,10 +13,12 @@ import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagi
 import { writeAudit } from '../utils/auditLogger.js';
 import razorpayService from '../services/razorpay.service.js';
 import bookingLifecycle from '../services/bookingLifecycle.service.js';
+import paymentRefunds from '../services/paymentRefunds.service.js';
 import hostPlan from '../services/hostPlan.service.js';
 import hostAccount from '../services/hostAccount.service.js';
 import { markUserDeleted, markUserSuspended, releaseIfDeleted, findEmailOwner } from '../services/userStatus.service.js';
 import { serverError } from '../utils/serverError.js';
+import { apiLogger } from '../utils/logger.js';
 
 const isOid = (s) => mongoose.Types.ObjectId.isValid(s);
 
@@ -678,8 +680,15 @@ const refundPayment = async (req, res) => {
         speed: 'normal',
       });
     } catch (err) {
-      return res.status(502).json({ message: 'razorpay refund failed', details: err?.message });
+      apiLogger.warn('admin refund refused by Razorpay', { paymentId: id, err: err?.error?.description || err?.message });
+      return res.status(502).json({ code: 'refund_failed', message: 'Razorpay did not accept the refund. Try again, or check the payment in the Razorpay dashboard.' });
     }
+
+    // A refund that failed earlier is still owed; this refund pays that first
+    // (it was already counted in the guest's refund total), and only the rest
+    // is new. So only the rest can be paid for by the platform.
+    const owedBefore = payment.refundOwedPaise || 0;
+    const resentPaise = Math.min(Number(amount), owedBefore);
 
     await bookingLifecycle.recordRefundOnPayment({
       razorpayPaymentId: payment.razorpayPaymentId,
@@ -688,18 +697,15 @@ const refundPayment = async (req, res) => {
       reason,
       status: refundResponse.status,
       adminId: req.adminId,
+      ...(payment.bookingId ? { bearer } : {}),
     });
     const updated = await Payment.findById(id);
 
     // Keep the booking in step, so the guest sees the refund, and recompute
     // the host's share on what the guest still paid.
     if (updated.bookingId) {
-      await Booking.updateOne(
-        { _id: updated.bookingId },
-        { $set: { refundStatus: refundResponse.status || 'initiated', razorpayRefundId: refundResponse.id } },
-      );
       await bookingLifecycle.resettleAfterRefund(updated.bookingId, {
-        platformBornePaise: bearer === 'platform' ? Number(amount) : 0,
+        platformBornePaise: bearer === 'platform' ? Number(amount) - resentPaise : 0,
       });
     }
 
@@ -709,11 +715,11 @@ const refundPayment = async (req, res) => {
     if (updated.meta?.kind === 'subscription' && updated.meta?.subscriptionId) {
       plan = await hostPlan.applyRefund({
         subscriptionId: updated.meta.subscriptionId,
-        totalRefundedPaise: updated.refundedAmount || 0,
+        totalRefundedPaise: paymentRefunds.intendedRefundPaise(updated),
       });
     }
 
-    await writeAudit(req, { action: 'payment.refund', target: { model: 'Payment', id }, payload: { amount, reason, bearer: bearer || null, razorpayRefundId: refundResponse.id, planCancelled: plan?.cancelled || false } });
+    await writeAudit(req, { action: 'payment.refund', target: { model: 'Payment', id }, payload: { amount, reason, bearer: bearer || null, razorpayRefundId: refundResponse.id, resentPaise, planCancelled: plan?.cancelled || false } });
     return res.status(200).json({ message: 'refund initiated', data: updated });
   } catch (err) {
     return serverError(req, res, err);
@@ -738,6 +744,14 @@ const refundPayment = async (req, res) => {
 /* DASHBOARD                                                                  */
 /* -------------------------------------------------------------------------- */
 
+/** Every booking status in exactly one dashboard group. */
+const DASHBOARD_BOOKING_GROUPS = {
+  upcoming: ['confirmed', 'accepted'],
+  completed: ['completed', 'no_show'],
+  cancelled: ['cancelled', 'cancelled_by_admin', 'cancelled_by_guest', 'rejected'],
+  unpaid: ['pending_payment', 'pending', 'expired', 'failed'],
+};
+
 const dashboardOverview = async (req, res) => {
   try {
     const startOfMonth = dayjs().startOf('month').toDate();
@@ -747,7 +761,7 @@ const dashboardOverview = async (req, res) => {
       usersTotal, usersNewMonth,
       adminsTotal,
       listingsTotal, listingsActive, listingsPending, listingsRejected,
-      bookingsTotal, bookingsPending, bookingsAccepted, bookingsRejected, bookingsToday,
+      bookingsTotal, bookingsUpcoming, bookingsCompleted, bookingsCancelled, bookingsUnpaid, bookingsToday,
       revenueAgg, revenueMonthAgg, revenueTodayAgg, subscriptionAgg,
       reviewsAgg,
     ] = await Promise.all([
@@ -759,9 +773,12 @@ const dashboardOverview = async (req, res) => {
       Listing.countDocuments({ status: 'pending_review' }),
       Listing.countDocuments({ status: 'rejected' }),
       Booking.countDocuments({}),
-      Booking.countDocuments({ status: 'pending' }),
-      Booking.countDocuments({ status: 'accepted' }),
-      Booking.countDocuments({ status: 'rejected' }),
+      // Current statuses, with the old ones (accepted, rejected, …) counted
+      // where they belong (constants/payment.js).
+      Booking.countDocuments({ status: { $in: DASHBOARD_BOOKING_GROUPS.upcoming } }),
+      Booking.countDocuments({ status: { $in: DASHBOARD_BOOKING_GROUPS.completed } }),
+      Booking.countDocuments({ status: { $in: DASHBOARD_BOOKING_GROUPS.cancelled } }),
+      Booking.countDocuments({ status: { $in: DASHBOARD_BOOKING_GROUPS.unpaid } }),
       Booking.countDocuments({ createdAt: { $gte: startOfDay } }),
       Payment.aggregate([{ $match: { status: { $in: ['captured', 'partially_refunded'] } } }, { $group: { _id: null, total: { $sum: { $subtract: ['$amount', '$refundedAmount'] } } } }]),
       Payment.aggregate([{ $match: { status: { $in: ['captured', 'partially_refunded'] }, createdAt: { $gte: startOfMonth } } }, { $group: { _id: null, total: { $sum: { $subtract: ['$amount', '$refundedAmount'] } } } }]),
@@ -780,7 +797,14 @@ const dashboardOverview = async (req, res) => {
         users:    { total: usersTotal, newThisMonth: usersNewMonth },
         admins:   { total: adminsTotal },
         listings: { total: listingsTotal, active: listingsActive, pendingReview: listingsPending, rejected: listingsRejected },
-        bookings: { total: bookingsTotal, pending: bookingsPending, accepted: bookingsAccepted, rejected: bookingsRejected, today: bookingsToday },
+        bookings: {
+          total: bookingsTotal,
+          upcoming: bookingsUpcoming,   // paid, stay not over yet
+          completed: bookingsCompleted,
+          cancelled: bookingsCancelled,
+          unpaid: bookingsUnpaid,       // checkouts never paid (expired, failed, still open)
+          today: bookingsToday,
+        },
         revenue:  {
           // Money collected, net of refunds: guest booking payments (most of
           // which is owed on to hosts) plus host plan payments.

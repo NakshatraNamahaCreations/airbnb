@@ -141,7 +141,7 @@ Fields:
 - `amount`, `currency` (default `INR`)
 - `status` — enum `['created', 'captured', 'failed', 'refunded', 'partially_refunded']`, default `'created'`, indexed
 - `provider` (default `'razorpay'`), `razorpayOrderId`, `razorpayPaymentId`, `razorpaySignature`
-- `refundedAmount`, `refunds[]: { refundId, amount, reason, status, createdAt, processedByAdminId }`
+- `refundedAmount` (sent back; failed refunds not counted), `refundOwedPaise` (failed and not yet sent again), `refundsRev` (bumped on every refund change), `refunds[]: { refundId (null if Razorpay refused to start it), amount, reason, status, bearer (host|platform, admin refunds of a booking), createdAt, failedAt, processedByAdminId }`. Changed only through [services/paymentRefunds.service.js](services/paymentRefunds.service.js)
 - `failureReason`, `capturedAt`, `meta`, timestamps
 
 ### 3.10 OtpSession — [models/otpSession.model.js](models/otpSession.model.js)
@@ -231,7 +231,7 @@ All paths under `/api/v1`. Auth column:
 | --- | --- | --- | --- |
 | POST | `/listings` | admin | Create listing for a host (`hostId` required in body) |
 | PATCH | `/listings/:id` | admin | Update |
-| DELETE | `/listings/:id` | admin | Delete |
+| DELETE | `/listings/:id` | admin | Delete. A listing with any booking other than never-paid checkouts (expired, failed) gets 409 `listing_has_bookings`: pause it instead. The host's `DELETE /listings/me/:id` has the same rule |
 | GET | `/listings` | user | Paginated list (`?page&limit&sort&q&status`) |
 | GET | `/listings/me` | user | Listings where `hostId == req.userId` |
 | GET | `/listings/nearby` | user | `$geoNear` |
@@ -351,7 +351,7 @@ The old guest Premium plan (`premium_monthly`) is no longer sold; existing buyer
 New for hosting money (see section 7b):
 | Method | Path | Role | Purpose |
 | --- | --- | --- | --- |
-| GET / PATCH | `/admin/settings` | any / super_admin | Host plan, commission, tax rates, payout timing, company details, SAC codes. Every change audited |
+| GET / PATCH | `/admin/settings` | any / super_admin | Host plan, commission, tax rates, payout timing, company details, SAC codes. Every change audited. Also `hostPlanQuotes[].activeHosts` (per plan bought) and `hostsOnPlan` {total, bought, givenOnly}: hosts with a plan running now, each once, including time given by admins |
 | POST | `/admin/users/:id/grant-premium` | admin+ | Free host-plan days, added after any existing time |
 | POST | `/admin/users/:id/revoke-host-plan` | admin+ | End a host's plan now |
 | GET | `/admin/users/:id/host-tax-profile` | any | Masked tax and bank details |
@@ -379,7 +379,7 @@ See [backend_data.md](backend_data.md) for full request/response detail. Summary
 | GET | `/admin/me` | admin |
 | PATCH | `/admin/me` | admin | { name?, phone?, password?, currentPassword? }. A new password (8+) needs the current one: 422 `wrong_password`, `weak_password` or `same_password`. Changing it signs out every other session and returns a fresh `token` for this browser |
 | POST | `/admin/me/sign-out-everywhere` | admin | Ends every session of this admin and returns `data.token` for this browser. Admin tokens carry `tv`, checked against `Admin.tokenVersion` (a missing value counts as 0); a stale one gets 401 `session_revoked`. A super admin's password reset also ends that admin's sessions |
-| GET | `/admin/dashboard/overview` | admin |
+| GET | `/admin/dashboard/overview` | admin | Users, listings, money taken net of refunds, reviews; `bookings` {total, today, upcoming (confirmed, old accepted), completed (with no-shows), cancelled (all cancel statuses, old rejected), unpaid (pending_payment, expired, failed, old pending)}: the four groups add up to total |
 | GET | `/admin/admins/summary` | super_admin | total, active, suspended, byRole {active, suspended}, signedInThisWeek, activeThisWeek (signed in or acted), neverSignedIn |
 | GET | `/admin/admins` | super_admin | Super admins first. Query: q (name, email, phone), role, status. Each row adds `activity` {lastActionAt, totalActions, actions7Days, privateData30Days} from the audit log |
 | POST | `/admin/admins` | super_admin | { email, password (8+), name?, phone?, role }. 409 `admin_exists` when the email is taken in any letter case |
@@ -412,10 +412,10 @@ See [backend_data.md](backend_data.md) for full request/response detail. Summary
 | GET | `/admin/bookings/summary` | admin | Tab counts, today's check-ins and check-outs, last 30 days (paid, refunded, commission, checkouts started), refunds failed or unprocessed after 2 days, paid per day |
 | GET | `/admin/bookings/:id` | admin | `{ booking, stage, nights, daysToCheckIn, listing, guest (with their booking counts), host, payment (with refunds), earnings (with payout), review, refundNeedsAttention, cancel: { allowed, paid, stayStarted, earningLocked, options: what full / policy / none would refund and leave the host if cancelled now }, cancelledBy, history }`. A deleted account shows its original phone and email; no signature or listing internals; history is null unless super_admin/admin |
 | POST | `/admin/bookings/:id/cancel` | super_admin/admin |
-| GET | `/admin/payments` | admin | Tabs `view`: all (Razorpay payments) / bookings / plans / refunded / failed / test (old records with no Razorpay id). `q` searches payer, Razorpay ids, payment or booking id; `userId`, `bookingId`, `from`, `to`, `sort`; `status` replaces the tab. Rows are an allowlist (no signature) with `kind`, payer, booking and listing, plan label, refund state |
+| GET | `/admin/payments` | admin | Tabs `view`: all (Razorpay payments) / bookings / plans / refunded / owed (a refund failed and hasn't been sent again) / failed / test (old records with no Razorpay id). Rows carry `refundOwedPaise`; a failed refund counts as stuck only while it is owed. `q` searches payer, Razorpay ids, payment or booking id; `userId`, `bookingId`, `from`, `to`, `sort`; `status` replaces the tab. Rows are an allowlist (no signature) with `kind`, payer, booking and listing, plan label, refund state |
 | GET | `/admin/payments/summary` | admin | Tab counts; last 30 days taken (by capture date), refunded (by refund date), net, bookings vs plans; refunds stuck; taken per day |
-| GET | `/admin/payments/:id` | admin | `{ payment (no signature value), kind, signatureVerified, user, refund: { refundablePaise, blockedReason, needsBearer }, booking (listing, host, money split, host payout state), plan (window, invoice, credit notes), attempts, history }`. History is null unless super_admin/admin |
-| POST | `/admin/payments/:id/refund` | super_admin/admin |
+| GET | `/admin/payments/:id` | admin | `{ payment (no signature value; refunds with bearer and failedAt), kind, signatureVerified, user, refund: { refundablePaise, blockedReason, needsBearer, failedRefundPaise, owedPaise }, booking (listing, host, money split, host payout state), plan (window, invoice, credit notes), attempts, history }`. History is null unless super_admin/admin |
+| POST | `/admin/payments/:id/refund` | super_admin/admin | { amount (paise), reason, bearer (host\|platform, required for a booking) }. When a refund failed earlier, this one pays what is owed first; only the part above it is new, so `bearer: platform` applies to that part only. Razorpay refusing it: 502 `refund_failed` |
 | GET | `/admin/feedbacks` | admin |
 | DELETE | `/admin/feedbacks/:id` | super_admin/admin |
 | GET | `/admin/kyc` | admin | Tabs `view`: all / review (KYC failed) / in_progress / verified / not_started / hosts_unverified / deleted, by the same rules as the Users page. `q` (also a deleted account's old phone or email, or user id), `sort` recent / oldest / match / name / joined; `status` (provider status) replaces the tab. Rows: steps, dates, match % (null when no score), a `reason` code and `stalled` (no activity for 3 days). No Aadhaar, PAN or selfie data |
@@ -493,6 +493,8 @@ The booking and subscription flows go through Razorpay. The mobile app **must no
 ### Webhook
 `POST /api/v1/payments/razorpay/webhook` — Razorpay → us. **No app auth.** Mounted with `express.raw()` so the body remains the original bytes. We verify HMAC over the raw body with `RAZORPAY_WEBHOOK_SECRET`, dedupe on `X-Razorpay-Event-Id`, then handle `payment.captured`, `payment.failed`, `refund.created/processed/failed`. Events are persisted to `PaymentEvent` for audit.
 
+Each event is checked with Razorpay first, and Razorpay's own amount and status are used. The three refund events take one path: Razorpay's current status of the refund decides, so a late `refund.created` for a refund that has since failed changes nothing. A failed refund comes off `Payment.refundedAmount` (payment status goes back to `captured` or `partially_refunded`) and becomes `refundOwedPaise`, mirrored on the booking (`refundOwedPaise`, `refundStatus: 'failed'`). The booking's `refundAmountPaise`, the host's share and the credit notes don't change: the guest is still owed that money. The next refund (from the admin panel, the Razorpay dashboard, or a cancellation, which sends what is owed along with its own refund) pays what is owed first and clears the flag. `payment.failed` records the attempt with the payer and amount from its booking or plan; an order we don't know gets no record. A failed event is retried by the expiry job.
+
 ### Env vars
 ```
 RAZORPAY_KEY_ID
@@ -553,9 +555,9 @@ Everything is off until an admin switches it on in **Platform settings**, so dep
 
 **Bookings**: a night can only be held by one confirmed booking (`BookingNight` unique index); a guest who pays for dates someone else confirmed first is refunded in full automatically. Confirm and cancel go through [services/bookingLifecycle.service.js](services/bookingLifecycle.service.js) from every path (app, webhook, admin), so refunds happen once.
 
-**Payouts** ([services/earnings.service.js](services/earnings.service.js)): each confirmed booking creates a `HostEarning` line, due 24h after check-in (settings). Admins pay everything due to a host as one `Payout` (verified bank account required), transfer it, and record the bank UTR. A refund after payout becomes a negative line on the next payout. For a refund on the Payments page the admin must choose who pays (`bearer: host|platform`): a platform-paid (goodwill) refund leaves the host's share unchanged. New commission default is 0% until an admin sets the launch rate. Booking dates are `YYYY-MM-DD` calendar days, stored as UTC midnight of that day.
+**Payouts** ([services/earnings.service.js](services/earnings.service.js)): each confirmed booking creates a `HostEarning` line, due 24h after check-in (settings). Admins pay everything due to a host as one `Payout` (verified bank account required), transfer it, and record the bank UTR. The lines are claimed under a new payout id and added up before the `Payout` is saved, so no payout is ever stored with a wrong amount; if the server stops in between, the expiry job gives those lines back after 10 minutes (`releaseOrphanedLines`). A refund after payout becomes a negative line on the next payout. For a refund on the Payments page the admin must choose who pays (`bearer: host|platform`): a platform-paid (goodwill) refund leaves the host's share unchanged. New commission default is 0% until an admin sets the launch rate. Booking dates are `YYYY-MM-DD` calendar days, stored as UTC midnight of that day.
 
-**Tax documents**: while tax is on, numbers are assigned per financial year (`SUB`, `STY`, `COM`, `CRN`) and invoices are printable pages ([services/invoiceDocument.service.js](services/invoiceDocument.service.js)). Monthly CSV reports: GST, TCS, TDS.
+**Tax documents**: while tax is on, numbers are assigned per financial year (`SUB`, `STY`, `COM`, `CRN`) and invoices are printable pages ([services/invoiceDocument.service.js](services/invoiceDocument.service.js)). Monthly CSV reports: GST, TCS, TDS. A booking's credit notes cover whatever of its refund total isn't credited yet (stay) and the commission no longer charged (commission), so a refund sent again after a failure gets no second note. A failed refund that is never sent again leaves its credit note in place: the accountant decides how to reverse it.
 
 **Before switching on, with your accountant**: confirm rates, SAC codes and invoice wording; GSTIN (and possibly registration in each state with listings); TAN; host terms; whether paying hosts from the platform account is acceptable under RBI's payment-aggregator rules.
 

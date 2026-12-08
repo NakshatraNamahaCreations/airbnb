@@ -12,13 +12,18 @@ const paymentSchema = new mongoose.Schema({
   razorpayOrderId: { type: String },
   razorpayPaymentId: { type: String, index: { unique: true, sparse: true } },
   razorpaySignature: { type: String },
-  refundedAmount: { type: Number, default: 0 },
+  // Refunds are changed only through services/paymentRefunds.service.js.
+  refundedAmount: { type: Number, default: 0 },   // sent back (failed refunds not counted)
+  refundOwedPaise: { type: Number, default: 0 },  // a refund failed and hasn't been sent again
+  refundsRev: { type: Number, default: 0 },       // bumped on every refund change
   refunds: [{
-    refundId: String,
+    refundId: String,         // null when Razorpay refused to start it
     amount: Number,
     reason: String,
-    status: String,
+    status: String,           // Razorpay's: pending / processed / failed (or 'initiated')
+    bearer: { type: String, enum: ['host', 'platform'] }, // admin refunds of a booking
     createdAt: { type: Date, default: Date.now },
+    failedAt: Date,
     processedByAdminId: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
   }],
   failureReason: { type: String },

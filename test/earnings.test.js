@@ -292,6 +292,80 @@ test('when refunds outweigh earnings, nothing is paid and the lines stay due', a
   assert.equal(Payout.docs.length, 1); // only the paid one
 });
 
+test('a payout stopped part-way leaves no payout with a wrong amount, and its lines come back', async () => {
+  await confirmedBooking({ checkInOffset: -2 });
+  // The database goes away right after the lines are claimed.
+  const realFind = HostEarning.find.bind(HostEarning);
+  HostEarning.find = () => { throw new Error('connection lost'); };
+  try {
+    await assert.rejects(earnings.createPayout({ hostId: host._id, adminId }), /connection lost/);
+  } finally {
+    HostEarning.find = realFind;
+  }
+  assert.equal(Payout.docs.length, 0, 'no payout saved before its amount is known');
+  assert.equal(lines()[0].status, 'in_payout');
+
+  // Ten minutes on, the scheduled job gives the line back and it can be paid.
+  assert.equal(await earnings.releaseOrphanedLines(new Date(Date.now() + 11 * 60 * 1000)), 1);
+  assert.deepEqual(lines().map((l) => [l.status, l.payoutId]), [['open', undefined]]);
+  const payout = await earnings.createPayout({ hostId: host._id, adminId });
+  assert.deepEqual([payout.amountPaise, payout.lineCount], [352400, 1]);
+});
+
+test('a payout whose save fails gives its lines back at once', async () => {
+  await confirmedBooking({ checkInOffset: -2 });
+  const realCreate = Payout.create;
+  Payout.create = async () => { throw new Error('connection lost'); };
+  try {
+    await assert.rejects(earnings.createPayout({ hostId: host._id, adminId }), /connection lost/);
+  } finally {
+    Payout.create = realCreate;
+  }
+  assert.equal(Payout.docs.length, 0);
+  assert.deepEqual(lines().map((l) => [l.status, l.payoutId]), [['open', undefined]]);
+});
+
+test('lines claimed by a payout that was never saved are given back after 10 minutes', async () => {
+  await confirmedBooking({ checkInOffset: -2 });
+  await confirmedBooking({ checkInOffset: -3 });
+  const [stranded, recent] = lines();
+  // The server stopped part-way: lines point at payout ids with no Payout.
+  const oldId = mongoose.Types.ObjectId.createFromTime(Math.floor((Date.now() - 11 * 60 * 1000) / 1000));
+  const newId = new mongoose.Types.ObjectId();
+  await HostEarning.updateOne({ _id: stranded._id }, { $set: { status: 'in_payout', payoutId: oldId } });
+  await HostEarning.updateOne({ _id: recent._id }, { $set: { status: 'in_payout', payoutId: newId } });
+  // A real payout, old enough, keeps its line.
+  await confirmedBooking({ checkInOffset: -4 });
+  const kept = lines()[2];
+  const real = await Payout.create({ _id: mongoose.Types.ObjectId.createFromTime(Math.floor((Date.now() - 60 * 60 * 1000) / 1000)), hostId: host._id, amountPaise: 352400, status: 'pending' });
+  await HostEarning.updateOne({ _id: kept._id }, { $set: { status: 'in_payout', payoutId: real._id } });
+
+  assert.equal(await earnings.releaseOrphanedLines(), 1);
+  const byId = (id) => HostEarning.docs.find((l) => String(l._id) === String(id));
+  assert.deepEqual([byId(stranded._id).status, byId(stranded._id).payoutId], ['open', undefined]);
+  assert.equal(byId(recent._id).status, 'in_payout', 'a payout being created right now is left alone');
+  assert.equal(byId(kept._id).status, 'in_payout');
+});
+
+test('cancelling a booking whose earlier refund failed sends that refund again with this one', async () => {
+  const b = await confirmedBooking({ policy: 'strict' }); // 10 days out: 50% back on cancelling
+  const { default: paymentRefunds } = await import('../services/paymentRefunds.service.js');
+  // An admin refunded ₹500; Razorpay failed it.
+  await lifecycle.recordRefundOnPayment({ razorpayPaymentId: b.razorpayPaymentId, refundId: 'rfnd_goodwill', amountPaise: 50000, status: 'processed' });
+  await lifecycle.resettleAfterRefund(b._id);
+  await paymentRefunds.applyRefund({ razorpayPaymentId: b.razorpayPaymentId, refundId: 'rfnd_goodwill', status: 'failed' });
+  await lifecycle.resettleAfterRefund(b._id);
+  let booking = await Booking.findById(b._id);
+  assert.deepEqual([booking.refundAmountPaise, booking.refundOwedPaise, booking.refundStatus], [50000, 50000, 'failed']);
+
+  const { refundPaise } = await lifecycle.cancelBooking({ bookingId: b._id, by: 'guest', guestId: b.guestId });
+  assert.equal(razorpay.refunds.at(-1).amountPaise, refundPaise + 50000, 'the failed ₹500 goes with the cancellation refund');
+  const p = await Payment.findOne({ razorpayPaymentId: b.razorpayPaymentId }).lean();
+  assert.deepEqual([p.refundedAmount, p.refundOwedPaise], [refundPaise + 50000, 0]);
+  booking = await Booking.findById(b._id);
+  assert.deepEqual([booking.refundAmountPaise, booking.refundOwedPaise], [refundPaise + 50000, 0]);
+});
+
 test('one host\'s payout never includes another host\'s earnings', async () => {
   const other = await newHost();
   await confirmedBooking({ checkInOffset: -2 });

@@ -114,6 +114,10 @@ const bookingSchema = new mongoose.Schema({
   // refund): it does not reduce what the host earns.
   platformBorneRefundPaise: { type: Number, default: 0 },
   refundStatus:       { type: String }, // 'initiated' | 'processed' | 'failed'
+  // Part of refundAmountPaise that failed at Razorpay and hasn't been sent
+  // again (mirrors Payment.refundOwedPaise). refundAmountPaise stays what the
+  // guest is owed in all, so the host's share doesn't move with a failure.
+  refundOwedPaise:    { type: Number, default: 0 },
   razorpayRefundId:   { type: String },
 
   // legacy

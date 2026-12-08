@@ -313,8 +313,24 @@ const updateMyListing = asyncHandler(async(req, res) => {
 });
 
 /**
+ * A listing with bookings can't be deleted: they would lose their listing in
+ * every history and report. Only checkouts that were never paid don't count.
+ * Returns the 409 response to send, or null when deleting is fine.
+ */
+const refuseIfBooked = async (listingId, res, { forAdmin = false } = {}) => {
+  const booked = await Booking.exists({ listingId, status: { $nin: ['expired', 'failed'] } });
+  if (!booked) return null;
+  return res.status(409).json({
+    code: 'listing_has_bookings',
+    message: forAdmin
+      ? 'This listing has bookings, so it can\'t be deleted. Pause it instead.'
+      : 'This listing has bookings, so it can\'t be deleted. You can pause it instead.',
+  });
+};
+
+/**
  * DELETE /listings/me/:id  (authenticate + authorizeRoles('host'))
- * Delete one of the caller's own listings.
+ * Delete one of the caller's own listings (not one with bookings).
  */
 const deleteMyListing = asyncHandler(async(req, res) => {
   const { userId } = req;
@@ -331,6 +347,7 @@ const deleteMyListing = asyncHandler(async(req, res) => {
   if (String(listing.hostId) !== String(userId)) {
     return res.status(403).json({ code: 'forbidden', message: 'You do not own this listing' });
   }
+  if (await refuseIfBooked(listing._id, res)) return;
 
   await Listing.findByIdAndDelete(id);
 
@@ -799,6 +816,11 @@ const deleteListing = asyncHandler(async(req, res) => {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw new NotFoundError('Invalid ID');
   }
+
+  if (!(await Listing.exists({ _id: id }))) {
+    return res.status(404).json({ message: 'Listing not found' });
+  }
+  if (await refuseIfBooked(id, res, { forAdmin: true })) return;
 
   const deletedListing = await Listing.findByIdAndDelete(id).lean();
   if (!deletedListing) {

@@ -178,6 +178,8 @@ const listBookings = async (req, res) => {
           paidPaise: p.guestTotalPaise ?? b.amountPaise ?? 0,
           refundedPaise: b.refundAmountPaise || 0,
           refundStatus: b.refundStatus || null,
+          // Part of refundedPaise that failed at Razorpay and must be sent again.
+          refundOwedPaise: b.refundOwedPaise || 0,
           commissionPaise: (s.settledAt ? s.commissionPaise : p.commissionPaise) ?? null,
           hostPayoutPaise: (s.settledAt ? s.hostPayoutPaise : p.hostPayoutPaise) ?? null,
         },
@@ -283,7 +285,7 @@ const BOOKING_FIELDS = [
   '_id', 'status', 'listingId', 'guestId', 'hostId', 'checkInDate', 'checkOutDate', 'guests', 'message',
   'amountPaise', 'subtotalPaise', 'taxPaise', 'serviceFeePaise', 'currency', 'taxSnapshot', 'invoices', 'pricing',
   'razorpayOrderId', 'razorpayPaymentId', 'cancellationPolicy', 'confirmedAt', 'cancelledAt', 'expiresAt',
-  'cancellationReason', 'cancelledByAdminId', 'refundAmountPaise', 'platformBorneRefundPaise', 'refundStatus', 'razorpayRefundId',
+  'cancellationReason', 'cancelledByAdminId', 'refundAmountPaise', 'refundOwedPaise', 'platformBorneRefundPaise', 'refundStatus', 'razorpayRefundId',
   'rejectionReason', 'completedAt', 'createdAt', 'updatedAt',
 ].join(' ');
 

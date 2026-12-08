@@ -35,12 +35,14 @@ const viewRules = () => ({
   all: { razorpayPaymentId: { $ne: null } },
   bookings: { bookingId: { $ne: null } },
   plans: { 'meta.kind': 'subscription' },
-  refunded: { refundedAmount: { $gt: 0 } },
+  refunded: { $or: [{ refundedAmount: { $gt: 0 } }, { refundOwedPaise: { $gt: 0 } }] },
+  // A refund failed and hasn't been sent again: the payer is still owed it.
+  owed: { refundOwedPaise: { $gt: 0 } },
   failed: { razorpayPaymentId: { $ne: null }, status: { $in: ['failed', 'created'] } },
   // Never went through Razorpay: early test data, with no status or date.
   test: { razorpayPaymentId: null, bookingId: null },
 });
-const VIEWS = ['all', 'bookings', 'plans', 'refunded', 'failed', 'test'];
+const VIEWS = ['all', 'bookings', 'plans', 'refunded', 'owed', 'failed', 'test'];
 
 const kindOf = (p) => (p.bookingId ? 'booking' : p.meta?.kind === 'subscription' ? 'plan' : p.razorpayPaymentId ? 'other' : 'test');
 
@@ -78,7 +80,7 @@ const buildFilter = async (query, q) => {
 
 /**
  * GET /admin/payments
- *   view     all (Razorpay payments) | bookings | plans | refunded | failed | test
+ *   view     all (Razorpay payments) | bookings | plans | refunded | owed (a refund failed) | failed | test
  *   q        payer name/phone/email, Razorpay payment or order id, payment or booking id
  *   userId, bookingId, from, to (YYYY-MM-DD, India time)
  *   status   older filter: one exact status, replacing the tab
@@ -91,7 +93,7 @@ const listPayments = async (req, res) => {
 
     const [items, total] = await Promise.all([
       Payment.find(filter)
-        .select('userId bookingId amount currency status razorpayOrderId razorpayPaymentId refundedAmount refunds failureReason capturedAt meta.kind meta.plan meta.subscriptionId createdAt')
+        .select('userId bookingId amount currency status razorpayOrderId razorpayPaymentId refundedAmount refundOwedPaise refunds failureReason capturedAt meta.kind meta.plan meta.subscriptionId createdAt')
         .populate('userId', 'name phone email deletedPhone deletedEmail status profileImage')
         .sort(sort).skip(skip).limit(limit).lean(),
       Payment.countDocuments(filter),
@@ -127,6 +129,7 @@ const listPayments = async (req, res) => {
         amount: p.amount || 0,
         currency: p.currency || 'INR',
         refundedAmount: p.refundedAmount || 0,
+        refundOwedPaise: p.refundOwedPaise || 0,
         razorpayPaymentId: p.razorpayPaymentId || null,
         razorpayOrderId: p.razorpayOrderId || null,
         bookingId: p.bookingId ? String(p.bookingId) : b ? String(b._id) : null,
@@ -140,8 +143,9 @@ const listPayments = async (req, res) => {
         refunds: {
           count: refunds.length,
           // Started but not confirmed by Razorpay yet; stuck after two days.
+          // A failed refund counts only until it has been sent again.
           pending: refunds.filter((r) => ['pending', 'initiated'].includes(r.status)).length,
-          stuck: refunds.filter((r) => r.status === 'failed'
+          stuck: refunds.filter((r) => (r.status === 'failed' && (p.refundOwedPaise || 0) > 0)
             || (['pending', 'initiated'].includes(r.status) && new Date(r.createdAt).getTime() < now - 2 * DAY)).length,
         },
         user: u ? {
@@ -218,7 +222,7 @@ const paymentsSummary = async (req, res) => {
         refundsStuck: [
           { $unwind: '$refunds' },
           { $match: { $or: [
-            { 'refunds.status': 'failed' },
+            { 'refunds.status': 'failed', refundOwedPaise: { $gt: 0 } },
             { 'refunds.status': { $in: ['pending', 'initiated'] }, 'refunds.createdAt': { $lt: new Date(now - 2 * DAY) } },
           ] } },
           { $count: 'n' },
@@ -282,7 +286,6 @@ const personOf = (u) => (u && typeof u === 'object' ? {
   memberSince: u.createdAt || null,
 } : null);
 
-const FAILED_REFUND_NOTE = 'Nothing more can be refunded from here: the failed refund is still counted as refunded. Send it again from the Razorpay dashboard.';
 const PERSON_FIELDS = 'name email phone deletedPhone deletedEmail status profileImage createdAt';
 const HISTORY_LABEL = {
   'payment.refund': 'Refunded the payer',
@@ -341,15 +344,14 @@ const getPaymentAdmin = async (req, res) => {
     const amount = p.amount || 0;
     const refunded = p.refundedAmount || 0;
     const refundable = Math.max(0, amount - refunded);
-    // A refund Razorpay later failed stays counted in refundedAmount (the webhook only marks the entry),
-    // so the refund endpoint won't send it again: say so instead of "refunded in full".
+    // Failed refunds are not counted in refundedAmount; what of them hasn't
+    // been sent again is owed (refundOwedPaise) and can be refunded from here.
     const failedRefundPaise = (p.refunds || []).filter((r) => r.status === 'failed').reduce((sum, r) => sum + (r.amount || 0), 0);
+    const owedPaise = p.refundOwedPaise || 0;
     // The refund endpoint's own conditions, in words.
     const refundBlocked = !p.razorpayPaymentId ? 'Not a Razorpay payment: nothing was charged, so nothing can be refunded.'
-      : !['captured', 'partially_refunded'].includes(p.status) ? (p.status === 'refunded' ? (failedRefundPaise > 0 ? FAILED_REFUND_NOTE : 'Already refunded in full.') : 'The payment was never completed, so nothing was charged.')
-        : refundable <= 0 ? (failedRefundPaise > 0
-          ? FAILED_REFUND_NOTE
-          : 'Already refunded in full.') : null;
+      : !['captured', 'partially_refunded'].includes(p.status) ? (p.status === 'refunded' ? 'Already refunded in full.' : 'The payment was never completed, so nothing was charged.')
+        : refundable <= 0 ? 'Already refunded in full.' : null;
 
     const T = todayUtc();
     const pr = booking?.pricing || {};
@@ -384,6 +386,8 @@ const getPaymentAdmin = async (req, res) => {
               reason: r.reason || null,
               status: r.status || null,
               createdAt: r.createdAt || null,
+              failedAt: r.failedAt || null,
+              bearer: r.bearer || null,
               by: r.processedByAdminId ? { kind: 'admin', email: a?.email || null } : { kind: 'system', email: null },
             };
           }),
@@ -393,7 +397,7 @@ const getPaymentAdmin = async (req, res) => {
         // Verified when the checkout came back; the value itself stays on the server.
         signatureVerified: !!p.razorpaySignature,
         user: personOf(p.userId),
-        refund: { refundablePaise: refundBlocked ? 0 : refundable, blockedReason: refundBlocked, needsBearer: !!booking, failedRefundPaise, hasBreakdown: !!booking?.pricing?.hostPayoutPaise || booking?.pricing?.hostPayoutPaise === 0 },
+        refund: { refundablePaise: refundBlocked ? 0 : refundable, blockedReason: refundBlocked, needsBearer: !!booking, failedRefundPaise, owedPaise, hasBreakdown: !!booking?.pricing?.hostPayoutPaise || booking?.pricing?.hostPayoutPaise === 0 },
         booking: booking ? {
           _id: booking._id,
           status: booking.status,

@@ -44,13 +44,16 @@ const isOps = (c) =>
   c && typeof c === 'object' && !(c instanceof Date) && !isOid(c) && !Array.isArray(c) &&
   Object.keys(c).length > 0 && Object.keys(c).every((k) => k.startsWith('$'));
 
+// As in MongoDB, null in a filter also matches a missing field.
+const equal = (value, cond) => (cond === null ? value == null : same(value, cond));
+
 const matchField = (value, cond) => {
-  if (!isOps(cond)) return same(value, cond);
+  if (!isOps(cond)) return equal(value, cond);
   return Object.entries(cond).every(([op, arg]) => {
     switch (op) {
-      case '$in': return arg.some((x) => same(value, x));
+      case '$in': return arg.some((x) => equal(value, x));
       case '$nin': return !arg.some((x) => same(value, x));
-      case '$ne': return !same(value, arg);
+      case '$ne': return !equal(value, arg);
       case '$exists': return (value !== undefined && value !== null) === arg;
       case '$lt': return value != null && norm(value) < norm(arg);
       case '$lte': return value != null && norm(value) <= norm(arg);

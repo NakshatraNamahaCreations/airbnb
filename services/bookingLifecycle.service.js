@@ -11,6 +11,7 @@
 import Booking from '../models/booking.model.js';
 import Payment from '../models/payment.model.js';
 import razorpayService from './razorpay.service.js';
+import paymentRefunds from './paymentRefunds.service.js';
 import refundPolicyService from './refundPolicy.service.js';
 import availability from './availability.service.js';
 import pricingService from './pricing.service.js';
@@ -54,26 +55,13 @@ const recordCapturedPayment = async ({ booking, razorpayOrderId, razorpayPayment
 };
 
 /**
- * Add a refund to the Payment record. Does nothing when this refund id is
- * already recorded, so it is safe to call from both the API path and the
- * webhook. Returns true when the refund was newly recorded.
+ * Add a refund to the Payment record. When this refund id is already
+ * recorded only its status is updated, so it is safe to call from both the
+ * API path and the webhook. Returns true when the refund was newly recorded.
  */
-const recordRefundOnPayment = async ({ razorpayPaymentId, refundId, amountPaise, reason, status, adminId }) => {
-  const payment = await Payment.findOne({ razorpayPaymentId });
-  if (!payment) return false;
-  if (payment.refunds.some((r) => r.refundId === refundId)) return false;
-
-  payment.refundedAmount = (payment.refundedAmount || 0) + Number(amountPaise);
-  payment.status = payment.refundedAmount >= payment.amount ? 'refunded' : 'partially_refunded';
-  payment.refunds.push({
-    refundId,
-    amount: Number(amountPaise),
-    reason: reason || '',
-    status: status || 'initiated',
-    ...(adminId ? { processedByAdminId: adminId } : {}),
-  });
-  await payment.save();
-  return true;
+const recordRefundOnPayment = async ({ razorpayPaymentId, refundId, amountPaise, reason, status, adminId, bearer }) => {
+  const out = await paymentRefunds.applyRefund({ razorpayPaymentId, refundId, amountPaise, reason, status, adminId, bearer });
+  return Boolean(out?.isNew);
 };
 
 /* -------------------------------------------------------------------------- */
@@ -176,11 +164,13 @@ const assignInvoiceNumbers = async (booking) => {
  * number:
  *   stay        the guest's refund, against the stay invoice
  *   commission  the commission the host no longer pays, against the
- *               commission invoice (reads the settlement, so call this after
- *               the booking's settlement is saved)
+ *               commission invoice
+ * Both cover whatever isn't credited yet, so calling this again adds nothing,
+ * and a refund sent again after a failure doesn't get a second note. Reads the
+ * booking's refund total and settlement, so call it after those are saved.
  * Never blocks the refund; a failure is logged.
  */
-const assignCreditNotes = async (bookingId, newlyRefundedPaise, at = new Date()) => {
+const assignCreditNotes = async (bookingId, at = new Date()) => {
   try {
     const booking = await Booking.findById(bookingId);
     const inv = booking?.invoices;
@@ -188,16 +178,20 @@ const assignCreditNotes = async (bookingId, newlyRefundedPaise, at = new Date())
     if (!p || (!inv?.stay && !inv?.commission)) return;
     const notes = [...(inv.creditNotes || [])];
 
-    if (inv.stay && newlyRefundedPaise > 0 && p.guestTotalPaise > 0) {
-      const taxable = Math.round((newlyRefundedPaise * p.subtotalPaise) / p.guestTotalPaise);
-      notes.push({
-        number: await invoiceNumber.next('CRN', at),
-        for: 'stay',
-        refundPaise: newlyRefundedPaise,
-        taxablePaise: taxable,
-        gstPaise: newlyRefundedPaise - taxable,
-        issuedAt: at,
-      });
+    if (inv.stay && p.guestTotalPaise > 0) {
+      const credited = notes.filter((n) => n.for === 'stay').reduce((sum, n) => sum + (n.refundPaise || 0), 0);
+      const newly = Math.min(booking.refundAmountPaise || 0, p.guestTotalPaise) - credited;
+      if (newly > 0) {
+        const taxable = Math.round((newly * p.subtotalPaise) / p.guestTotalPaise);
+        notes.push({
+          number: await invoiceNumber.next('CRN', at),
+          for: 'stay',
+          refundPaise: newly,
+          taxablePaise: taxable,
+          gstPaise: newly - taxable,
+          issuedAt: at,
+        });
+      }
     }
 
     const s = p.settlement;
@@ -278,7 +272,14 @@ const refundForTakenDates = async ({ booking, razorpayOrderId, razorpayPaymentId
       razorpayPaymentId,
       err: err.message,
     });
+    // Kept on the payment as a failed refund, so it shows as owed until sent.
+    await paymentRefunds.addUnsentRefund({
+      razorpayPaymentId,
+      amountPaise: claimed.amountPaise,
+      reason: 'dates_unavailable',
+    });
     claimed.refundStatus = 'failed';
+    claimed.refundOwedPaise = claimed.amountPaise;
     await claimed.save();
     return { outcome: 'dates_taken_refund_failed', booking: claimed };
   }
@@ -317,6 +318,11 @@ const settlementFor = (booking, totalRefundedPaise, at = new Date()) => {
  * refunds the platform pays for (`platformBornePaise`, this refund's amount
  * when the admin chose so), which leave the host's share as it was.
  *
+ * The total used is what the guest is owed back: refunds sent plus any that
+ * failed and wait to be sent again (Payment.refundOwedPaise). So a failed
+ * refund changes neither the host's share nor the credit notes; it only
+ * flags the booking (refundOwedPaise, refundStatus 'failed').
+ *
  * Call it after the refund is on the Payment record. Safe to call again.
  */
 const resettleAfterRefund = async (bookingId, { platformBornePaise = 0 } = {}) => {
@@ -326,16 +332,22 @@ const resettleAfterRefund = async (bookingId, { platformBornePaise = 0 } = {}) =
   const booking = await Booking.findById(bookingId);
   if (!booking) return null;
   const payment = booking.razorpayPaymentId
-    ? await Payment.findOne({ razorpayPaymentId: booking.razorpayPaymentId })
+    ? await Payment.findOne({ razorpayPaymentId: booking.razorpayPaymentId }).lean()
     : null;
-  const totalRefunded = payment ? payment.refundedAmount || 0 : booking.refundAmountPaise || 0;
-  const newlyRefunded = totalRefunded - (booking.refundAmountPaise || 0);
+  const totalRefunded = payment ? paymentRefunds.intendedRefundPaise(payment) : booking.refundAmountPaise || 0;
 
   const set = { refundAmountPaise: totalRefunded };
+  if (payment) {
+    set.refundOwedPaise = payment.refundOwedPaise || 0;
+    const status = paymentRefunds.bookingRefundStatus(payment);
+    if (status) set.refundStatus = status;
+    const latest = paymentRefunds.latestRefundId(payment);
+    if (latest) set.razorpayRefundId = latest;
+  }
   const settlement = settlementFor(booking, totalRefunded);
   if (settlement) set['pricing.settlement'] = settlement;
   await Booking.updateOne({ _id: booking._id }, { $set: set });
-  if (newlyRefunded > 0) await assignCreditNotes(booking._id, newlyRefunded);
+  await assignCreditNotes(booking._id);
 
   // Unpaid or never-confirmed bookings have no earning line to change.
   if (settlement && ['confirmed', 'accepted', 'completed', 'cancelled', 'cancelled_by_admin'].includes(booking.status)) {
@@ -410,6 +422,13 @@ const cancelBooking = async ({ bookingId, by, guestId, adminId, reason, refundMo
     ? previewRefund(booking, { refundMode: mode, at: now })
     : { refundPaise: 0, alreadyRefunded: booking.refundAmountPaise || 0, policy: null };
 
+  // A refund that failed earlier is still owed: send it with this one. (A
+  // refund after a failure is counted against what is owed first.)
+  const owedPaise = paid && booking.razorpayPaymentId
+    ? (await Payment.findOne({ razorpayPaymentId: booking.razorpayPaymentId }).lean())?.refundOwedPaise || 0
+    : 0;
+  const sendPaise = refundPaise + owedPaise;
+
   const cancelledStatus = isAdmin ? 'cancelled_by_admin' : 'cancelled';
   const previousStatus = booking.status;
   const settlement = paid ? settlementFor(booking, alreadyRefunded + refundPaise, now) : null;
@@ -423,7 +442,7 @@ const cancelBooking = async ({ bookingId, by, guestId, adminId, reason, refundMo
         cancelledAt: now,
         cancellationReason: reason || '',
         refundAmountPaise: alreadyRefunded + refundPaise,
-        refundStatus: refundPaise > 0 ? 'pending' : (booking.refundStatus || 'none'),
+        refundStatus: sendPaise > 0 ? 'pending' : (booking.refundStatus || 'none'),
         ...(isAdmin ? { cancelledByAdminId: adminId } : {}),
         ...(settlement ? { 'pricing.settlement': settlement } : {}),
       },
@@ -434,12 +453,12 @@ const cancelBooking = async ({ bookingId, by, guestId, adminId, reason, refundMo
     throw new ValidationError('NOT_CANCELABLE', 'Booking was changed by another request');
   }
 
-  if (refundPaise > 0) {
+  if (sendPaise > 0) {
     let refund;
     try {
       refund = await razorpayService.refundPayment({
         paymentId: claimed.razorpayPaymentId,
-        amountPaise: refundPaise,
+        amountPaise: sendPaise,
         notes: {
           bookingId: String(claimed._id),
           reason: reason || '',
@@ -470,19 +489,19 @@ const cancelBooking = async ({ bookingId, by, guestId, adminId, reason, refundMo
       throw new ValidationError('REFUND_FAILED', 'Refund could not be initiated');
     }
 
-    claimed.refundStatus = 'initiated';
-    claimed.razorpayRefundId = refund.id;
-    await claimed.save();
-
-    await recordRefundOnPayment({
+    const recorded = await paymentRefunds.applyRefund({
       razorpayPaymentId: claimed.razorpayPaymentId,
       refundId: refund.id,
-      amountPaise: refundPaise,
+      amountPaise: sendPaise,
       reason,
       status: refund.status,
       adminId: isAdmin ? adminId : undefined,
     });
-    await assignCreditNotes(claimed._id, refundPaise, now);
+    claimed.refundStatus = 'initiated';
+    claimed.razorpayRefundId = refund.id;
+    claimed.refundOwedPaise = recorded?.payment?.refundOwedPaise || 0;
+    await claimed.save();
+    await assignCreditNotes(claimed._id, now);
   }
 
   await availability.releaseNights(claimed._id);

@@ -1,0 +1,175 @@
+/**
+ * The refunds on a Payment record, kept in one place.
+ *
+ *   refundedAmount   money actually on its way back: every refund except
+ *                    failed ones
+ *   refundOwedPaise  money still owed to the payer because a refund failed
+ *                    (or Razorpay refused to start it), less any refund sent
+ *                    after that failure. A later refund, from the admin panel
+ *                    or the Razorpay dashboard, replaces the failed one.
+ *   status           captured / partially_refunded / refunded, from refundedAmount
+ *
+ * Every change goes through `applyRefund` or `addUnsentRefund`, which read the
+ * record, work out the new state and write it back only if nobody else wrote
+ * in between (`refundsRev`), retrying otherwise. So the same refund arriving
+ * from the API and from a webhook at once is still counted once.
+ *
+ * A failed refund changes the money moved, not what the payer is owed: the
+ * booking keeps its refund total (and the host's share) and is flagged until
+ * the refund is sent again.
+ */
+import Payment from '../models/payment.model.js';
+
+const TAKEN = ['captured', 'partially_refunded', 'refunded'];
+const MAX_TRIES = 8;
+
+const sum = (list) => list.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+const time = (d) => (d ? new Date(d).getTime() : 0);
+
+/** status and refundOwedPaise for a payment in the state `p`. */
+const derive = (p) => {
+  const refunds = p.refunds || [];
+  const failed = refunds.filter((r) => r.status === 'failed');
+  let owed = 0;
+  if (failed.length) {
+    // Refunds started after the first failure count towards it.
+    const since = Math.min(...failed.map((r) => time(r.failedAt || r.createdAt)));
+    const resent = refunds.filter((r) => r.status !== 'failed' && time(r.createdAt) >= since);
+    owed = Math.max(0, sum(failed) - sum(resent));
+  }
+  const refunded = p.refundedAmount || 0;
+  let { status } = p;
+  if (TAKEN.includes(status)) {
+    status = refunded <= 0 ? 'captured' : refunded >= (p.amount || 0) ? 'refunded' : 'partially_refunded';
+  }
+  return { status, refundOwedPaise: owed };
+};
+
+/**
+ * Change a payment's refunds with `change(draft)`, which edits
+ * `draft.refunds` and `draft.refundedAmount` and returns what it wants
+ * returned. Written only when nobody changed the record meanwhile.
+ * Returns { payment (lean, after), result } or null when there's no payment.
+ */
+const update = async (razorpayPaymentId, change) => {
+  for (let i = 0; i < MAX_TRIES; i += 1) {
+    const p = await Payment.findOne({ razorpayPaymentId }).lean();
+    if (!p) return null;
+    const draft = {
+      refunds: (p.refunds || []).map((r) => ({ ...r })),
+      refundedAmount: p.refundedAmount || 0,
+    };
+    const result = change(draft, p);
+    const next = derive({ ...p, ...draft });
+    const same = JSON.stringify(draft.refunds) === JSON.stringify(p.refunds || [])
+      && draft.refundedAmount === (p.refundedAmount || 0)
+      && next.status === p.status
+      && next.refundOwedPaise === (p.refundOwedPaise || 0);
+    if (same) return { payment: p, result };
+
+    const rev = p.refundsRev || 0;
+    const written = await Payment.updateOne(
+      { _id: p._id, refundsRev: rev === 0 ? { $in: [0, null] } : rev },
+      {
+        $set: {
+          refunds: draft.refunds,
+          refundedAmount: draft.refundedAmount,
+          status: next.status,
+          refundOwedPaise: next.refundOwedPaise,
+        },
+        $inc: { refundsRev: 1 },
+      },
+    );
+    if (written.matchedCount) return { payment: await Payment.findById(p._id).lean(), result };
+  }
+  throw new Error(`refunds of payment ${razorpayPaymentId} kept changing; try again`);
+};
+
+/**
+ * Record a refund, or a new status for one already recorded. Moving into or
+ * out of 'failed' takes its amount off, or puts it back on, refundedAmount.
+ *
+ * @returns {Promise<null|{ payment: object, isNew: boolean, failedNow: boolean }>}
+ *   isNew      the refund wasn't recorded before
+ *   failedNow  it was counted as refunded and has now failed
+ */
+const applyRefund = async ({ razorpayPaymentId, refundId, amountPaise, status, reason, adminId, bearer, at = new Date() }) => {
+  const st = status || 'initiated';
+  const out = await update(razorpayPaymentId, (draft) => {
+    const entry = draft.refunds.find((r) => r.refundId === refundId);
+    if (!entry) {
+      const amount = Number(amountPaise);
+      draft.refunds.push({
+        refundId,
+        amount,
+        reason: reason || '',
+        status: st,
+        createdAt: at,
+        ...(st === 'failed' ? { failedAt: at } : {}),
+        ...(adminId ? { processedByAdminId: adminId } : {}),
+        ...(bearer ? { bearer } : {}),
+      });
+      if (st !== 'failed') draft.refundedAmount += amount;
+      return { isNew: true, failedNow: false };
+    }
+    const was = entry.status;
+    entry.status = st;
+    if (was !== 'failed' && st === 'failed') {
+      draft.refundedAmount -= Number(entry.amount) || 0;
+      entry.failedAt = at;
+      return { isNew: false, failedNow: true };
+    }
+    if (was === 'failed' && st !== 'failed') {
+      draft.refundedAmount += Number(entry.amount) || 0;
+      delete entry.failedAt;
+    }
+    return { isNew: false, failedNow: false };
+  });
+  if (!out) return null;
+  return { payment: out.payment, ...out.result };
+};
+
+/**
+ * Razorpay refused to start a refund we owe (so there is no refund id): keep
+ * it on the record as a failed refund, so it is owed and shown like one.
+ */
+const addUnsentRefund = async ({ razorpayPaymentId, amountPaise, reason, at = new Date() }) => {
+  const out = await update(razorpayPaymentId, (draft) => {
+    draft.refunds.push({
+      refundId: null,
+      amount: Number(amountPaise),
+      reason: reason || '',
+      status: 'failed',
+      createdAt: at,
+      failedAt: at,
+    });
+  });
+  return out ? out.payment : null;
+};
+
+/** What the payer is meant to get back in all: sent plus still owed. */
+const intendedRefundPaise = (payment) => (payment?.refundedAmount || 0) + (payment?.refundOwedPaise || 0);
+
+/** The booking's refundStatus, mirroring the payment's refunds. */
+const bookingRefundStatus = (payment) => {
+  if ((payment?.refundOwedPaise || 0) > 0) return 'failed';
+  const sent = (payment?.refunds || []).filter((r) => r.status !== 'failed' && r.refundId);
+  if (!sent.length) return null;
+  return sent.reduce((a, b) => (time(b.createdAt) >= time(a.createdAt) ? b : a)).status || 'initiated';
+};
+
+/** The latest refund with an id (for Booking.razorpayRefundId). */
+const latestRefundId = (payment) => {
+  const withId = (payment?.refunds || []).filter((r) => r.refundId);
+  if (!withId.length) return null;
+  return withId.reduce((a, b) => (time(b.createdAt) >= time(a.createdAt) ? b : a)).refundId;
+};
+
+export default {
+  derive,
+  applyRefund,
+  addUnsentRefund,
+  intendedRefundPaise,
+  bookingRefundStatus,
+  latestRefundId,
+};
