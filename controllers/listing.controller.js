@@ -15,6 +15,7 @@ import Feedback from '../models/feedback.model.js';
 import dayjs from 'dayjs';
 import { parsePagination, buildPaginationMeta, escapeRegex } from '../utils/pagination.js';
 import { writeAudit } from '../utils/auditLogger.js';
+import { publicListing, hidePrivateFields, clampRadius, MAX_GEO_RESULTS } from '../utils/publicListing.js';
 
 
 
@@ -335,7 +336,7 @@ const getAllListings = asyncHandler(async(req, res) => {
 
   res.status(200).json({
     message: 'host listings',
-    data: { count: listings.length, listings },
+    data: { count: listings.length, listings: listings.map(publicListing) },
     pagination: buildPaginationMeta(total, page, limit),
   });
 });
@@ -356,9 +357,8 @@ const getAllListings = asyncHandler(async(req, res) => {
 const searchListings = asyncHandler(async(req, res) => {
   const { userId } = req;
   const { searchQuery, checkInDate, checkOutDate, location, guests } = req.body;
-  const { latitude, longitude, radius = 3000 } = location;
-  const { page = 1, limit = 10 } = req.query; // or req.body
-  const skip = (page - 1) * limit;
+  const { latitude, longitude } = location || {};
+  const radius = clampRadius(location?.radius, 3000);
 
 
   const visible = await listingVisibility.rules();
@@ -381,18 +381,18 @@ const searchListings = asyncHandler(async(req, res) => {
     }
   }
 
-  const { adults = 0, children = 0, infants = 0, pets = 0 } = guests || {};
+  // Plain numbers only: an object here would become a database operator.
+  const count = (v) => Math.max(0, Math.min(50, Math.floor(Number(v)) || 0));
+  const adults = count(guests?.adults);
+  const children = count(guests?.children);
+  const infants = count(guests?.infants);
+  const pets = count(guests?.pets);
   const totalGuests = adults + children;
 
   // adults + children share the maxGuests cap; infants and pets have their own caps
   if (totalGuests > 0) filter.maxGuests = { $gte: totalGuests };
   if (infants > 0) filter.maxInfants = { $gte: infants };
   if (pets > 0) filter.maxPets = { $gte: pets };
-
-
-  console.log({ longitude, latitude });
-  // console.log('parsed long: ', parseFloat(longitude), 'parsed lat: ', parseFloat(latitude));
-  // console.log('typeof userId:', typeof userId, userId);
 
 
   const pipeline = [{
@@ -402,11 +402,11 @@ const searchListings = asyncHandler(async(req, res) => {
         coordinates: [parseFloat(longitude), parseFloat(latitude)],
       },
       distanceField: 'distance',
-      maxDistance: parseInt(radius), // in meters
+      maxDistance: radius, // in meters, capped
       spherical: true,
       query: filter, // apply your filter conditions here
     },
-  }, {
+  }, { $limit: MAX_GEO_RESULTS }, {
     $lookup: {
       from: 'favorites',
       let: { listingId: '$_id' },       // pass current listingId
@@ -461,26 +461,28 @@ const getListing = asyncHandler(async(req, res) => {
   const { userId } = req;
   const { id } = req.params;
   const { checkInDate, checkOutDate } = req.query;
-console.log("userId",userId)
 
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw new NotFoundError('Invalid ID');
   }
 
-  // Populate the host so the app can show the real host name/contact.
-  const listing = await Listing.findById(id)
-    .populate('hostId', 'name email phone')
+  // The host's name only. A guest gets the host's phone once their booking is
+  // confirmed (GET /bookings/history), never from the public listing page.
+  const fullListing = await Listing.findById(id)
+    .populate('hostId', 'name')
     .lean();
 
-  if (!listing) {
+  if (!fullListing) {
     throw new NotFoundError('listing doesnt exist');
   }
 
   // A listing that isn't live is visible only to its own host, and to guests
   // who have booked it (they still need its details and address).
-  const isOwner = String(listing.hostId?._id || listing.hostId) === String(userId);
+  const isOwner = String(fullListing.hostId?._id || fullListing.hostId) === String(userId);
   const visible = await listingVisibility.rules();
-  if (!visible.isPublic(listing) && !isOwner) {
+  // Internal fields only for the listing's own host.
+  const listing = isOwner ? fullListing : publicListing(fullListing);
+  if (!visible.isPublic(fullListing) && !isOwner) {
     const hasBooking = await Booking.countDocuments({
       listingId: listing._id,
       guestId: userId,
@@ -656,7 +658,9 @@ const recentlyViewed = asyncHandler(async(req, res) => {
   if (user && user.recentlyViewed) {
     // Drop listings that were deleted or are no longer live.
     const visible = await listingVisibility.rules();
-    user.recentlyViewed = user.recentlyViewed.filter((item) => visible.isPublic(item.listing));
+    user.recentlyViewed = user.recentlyViewed
+      .filter((item) => visible.isPublic(item.listing))
+      .map((item) => ({ ...item, listing: publicListing(item.listing) }));
     // Sort the recentlyViewed array by viewedAt (latest viewed first)
     user.recentlyViewed.sort((a, b) => new Date(b.viewedAt) - new Date(a.viewedAt));
   }
@@ -672,7 +676,8 @@ const recentlyViewed = asyncHandler(async(req, res) => {
 
 // Get all listings near a user (or a given location)
 const getNearbyListings = asyncHandler(async(req, res) => {
-  const { latitude, longitude, radius } = req.query; // Radius in meters
+  const { latitude, longitude } = req.query;
+  const radius = clampRadius(req.query.radius, 10 * 1000); // metres, capped
   const visible = await listingVisibility.rules();
 
   const nearbyListings = await Listing.aggregate([
@@ -683,14 +688,14 @@ const getNearbyListings = asyncHandler(async(req, res) => {
           coordinates: [parseFloat(longitude), parseFloat(latitude)], // Search from these coordinates
         },
         distanceField: 'distance', // Field to store the calculated distance
-        maxDistance: parseInt(radius), // Limit the search by radius (in meters)
+        maxDistance: radius,
         spherical: true, // Use spherical geometry for accurate distance calculation
         query: visible.filter,
       },
     },
+    { $limit: MAX_GEO_RESULTS },
+    { $project: hidePrivateFields },
   ]);
-
-  apiLogger.info('getNearbyListings: ');
 
   res.status(200).json(nearbyListings);
 

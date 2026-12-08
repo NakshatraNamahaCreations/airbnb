@@ -1576,3 +1576,38 @@ test('wishlists: nobody can rename, delete or add to someone else\'s', async () 
   r = await call('DELETE', `/wishlists/${mine._id}`, guestToken);
   assert.equal(r.status, 200);
 });
+
+/* ------------------------ security: Phase 1 fixes ------------------------- */
+
+const PRIVATE_LISTING_FIELDS = ['propertyProofKey', 'registrationNumber', 'commissionPct', 'createdByAdminId', 'hostSubActiveUntil'];
+
+test('listing pages: guests see the host\'s name only and no internal fields; the host sees their own', async () => {
+  await Listing.updateOne({ _id: listingId }, { $set: { propertyProofKey: 'private/proof.pdf', registrationNumber: 'REG-123', commissionPct: 7 } });
+
+  // Another guest opens the listing.
+  let r = await call('GET', `/listings/${listingId}`, guest2Token);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const seen = r.body.data.listing;
+  assert.equal(typeof seen.hostId, 'object');
+  assert.ok(seen.hostId.name, 'host name is shown');
+  assert.equal(seen.hostId.phone, undefined, 'no host phone');
+  assert.equal(seen.hostId.email, undefined, 'no host email');
+  for (const f of PRIVATE_LISTING_FIELDS) assert.equal(seen[f], undefined, `no ${f}`);
+
+  // The host opens their own listing and still sees everything.
+  r = await call('GET', `/listings/${listingId}`, hostToken);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data.listing.registrationNumber, 'REG-123');
+
+  // Lists and recently viewed carry no internal fields either.
+  r = await call('GET', '/listings', guest2Token);
+  assert.equal(r.status, 200);
+  const inList = r.body.data.listings.find((l) => String(l._id) === String(listingId));
+  assert.ok(inList, 'the live listing is listed');
+  for (const f of PRIVATE_LISTING_FIELDS) assert.equal(inList[f], undefined, `no ${f} in list`);
+  r = await call('GET', '/listings/recently-viewed', guest2Token);
+  assert.equal(r.status, 200);
+  const viewed = r.body.data.find((x) => String(x.listing?._id) === String(listingId));
+  assert.ok(viewed, 'the listing just opened is in recently viewed');
+  for (const f of PRIVATE_LISTING_FIELDS) assert.equal(viewed.listing[f], undefined, `no ${f} in recently viewed`);
+});
