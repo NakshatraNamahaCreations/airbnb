@@ -252,4 +252,4 @@ const usersSummary = async (req, res) => {
   }
 };
 
-export { listUsers, usersSummary, kycStateOf, faceFailedByAdminOf, VIEW_RULES, KYC_RULES };
+export { listUsers, usersSummary, kycStateOf, faceFailedOf, faceFailedByAdminOf, VIEW_RULES, KYC_RULES };

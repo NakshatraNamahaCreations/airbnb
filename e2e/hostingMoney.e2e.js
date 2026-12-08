@@ -847,9 +847,13 @@ test('admin users list: tabs agree with their counts, KYC follows the hosting ch
   const hostRow = r.body.data.find((u) => String(u._id) === String(host._id));
   assert.equal(hostRow.activity.listings >= 1, true);
 
+  const listed = (await call('GET', `/admin/users?q=${meonOnly.phone}`, adminToken)).body.data.find((u) => String(u._id) === String(meonOnly._id));
   r = await call('GET', `/admin/users/${meonOnly._id}`, adminToken);
   assert.ok(!JSON.stringify(r.body).includes('XXXX2222'));
   assert.equal(r.body.data.user.meonKyc.status, 'verified');
+  // The detail page's KYC state is the list's, not the provider's word.
+  assert.deepEqual(r.body.data.kyc, listed.kyc);
+  assert.equal(typeof r.body.data.stats.paidBookings, 'number');
 
   r = await call('GET', '/admin/users?q=(', adminToken);
   assert.equal(r.status, 200);

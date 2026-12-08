@@ -19,6 +19,7 @@ import hostAccount from '../services/hostAccount.service.js';
 import { markUserDeleted, markUserSuspended, releaseIfDeleted, findEmailOwner } from '../services/userStatus.service.js';
 import { serverError } from '../utils/serverError.js';
 import { apiLogger } from '../utils/logger.js';
+import { kycStateOf, faceFailedOf } from './userAdmin.controller.js';
 
 const isOid = (s) => mongoose.Types.ObjectId.isValid(s);
 
@@ -158,14 +159,27 @@ const getUserById = async (req, res) => {
     // Tax and bank details have their own endpoint (masked, reveal audited).
     if (user.hostProfile) { delete user.hostProfile.tax; delete user.hostProfile.payoutDetails; }
 
-    const [bookings, listingsOwned, reviews] = await Promise.all([
+    const [bookings, paidBookings, listingsOwned, reviews, withSelfie] = await Promise.all([
       Booking.countDocuments({ guestId: id }),
+      // Stays actually paid for (checkouts never paid have no confirmedAt).
+      Booking.countDocuments({ guestId: id, confirmedAt: { $exists: true } }),
       Listing.countDocuments({ hostId: id }),
       Feedback.countDocuments({ user: id }),
+      User.exists({ _id: id, faceUrl: { $exists: true, $nin: [null, ''] } }),
     ]);
 
     return res.status(200).json({
-      data: { user, stats: { bookings, listingsOwned, reviews } },
+      data: {
+        user,
+        stats: { bookings, paidBookings, listingsOwned, reviews },
+        // The same KYC state as the Users list and the KYC page.
+        kyc: {
+          state: kycStateOf(user, Boolean(withSelfie)),
+          aadhaar: user.aadhaar === true,
+          face: user.face === true,
+          faceFailed: faceFailedOf(user, Boolean(withSelfie)),
+        },
+      },
     });
   } catch (err) {
     return serverError(req, res, err);
